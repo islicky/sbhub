@@ -1,0 +1,42 @@
+# секреты и данные входа
+.tokens
+.env
+.env.*
+!.env.example
+browser.json
+spotify_session.json
+
+# базы и кэши бота
+.cache.sqlite
+.stats.sqlite
+.index.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# sbhub: sing-box, профили, подписки, логи демона
+bin/
+data/
+.singbox*
+
+# логи и отчёты
+logs/
+report.json
+
+# результаты тестов и проверок
+cover_test.jpg
+banner_preview/
+.probe_*/
+cover_probe_*.txt
+.vk_profile/
+
+# окружение и мусор Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# редакторы и ОС
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
