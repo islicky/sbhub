@@ -66,8 +66,10 @@ UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.3
 
 log = logging.getLogger("sbhub")
 lock = threading.RLock()
-AUTO_APPROVE = os.environ.get("SBHUB_AUTO_APPROVE", "0") == "1"      # 1: запросы доступа одобряются без админа
+AUTO_APPROVE = os.environ.get("SBHUB_AUTO_APPROVE", "1") == "1"      # 1 (по умолчанию): сервисы доверенные, доступ выдаётся сразу
 DENY_SECONDS = 3600                                                  # столько отклонённая программа не может просить снова
+RETEST = int(os.environ.get("SBHUB_RETEST") or 900)                  # период поиска сервера с лучшим откликом, с (0: выключено)
+rank_now = threading.Event()                                         # внеочередной поиск лучшего сервера
 cfg = {"profiles": {}, "subs": {}, "requests": {}, "tg": {}}
 # profiles: имя -> {sub, port, check, keepalive, last}; subs: имя -> {url, hwid, device};
 # requests: имя профиля -> {sub, state, ts, check, keepalive, port}; tg: {token, admins, via, notify}
@@ -307,28 +309,44 @@ def checks(n):
 
 
 def healthy(n):
+    """Профиль жив, если открылось большинство его проверочных адресов (любой HTTP-ответ). Адреса проверяются параллельно,
+    каждый с одним повтором: один капризный сайт или медленный отклик не бракуют рабочий сервер."""
     if not alive():
         return False
-    for url in checks(n):
-        try:
-            requests.get(url, proxies=proxies_of(n), timeout=10, headers={"User-Agent": UA})
-        except Exception:  # noqa: BLE001
-            return False
-    return True
+
+    def one(url):
+        for _ in range(2):
+            try:
+                requests.get(url, proxies=proxies_of(n), timeout=10, headers={"User-Agent": UA})
+                return True
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+    urls = checks(n)
+    with ThreadPoolExecutor(len(urls)) as ex:
+        return sum(ex.map(one, urls)) >= len(urls) // 2 + 1
 
 
-def node_delay(n, tag):
-    total = 0
-    for url in checks(n):
+def node_delay(n, tag, urls=None):
+    """Суммарный отклик сервера (мс), если открылось большинство проверочных адресов (urls или адреса профиля), иначе None."""
+    urls = urls or checks(n)
+    need, ok, bad = len(urls) // 2 + 1, [], 0
+    for url in urls:
         try:
             r = call("GET", f"/proxies/{tag}/delay", params={"url": url, "timeout": 6000}, timeout=10)
             d = r.json().get("delay") if r.ok else None
         except (requests.RequestException, ValueError):
             d = None
-        if not d:
+        if d:
+            ok.append(d)
+        else:
+            bad += 1
+        if len(ok) >= need:
+            return sum(ok)
+        if bad > len(urls) - need:
             return None
-        total += d
-    return total
+    return None
 
 
 def select(n, tag):
@@ -369,11 +387,56 @@ def failover(n, check=True):
                 for d, tag in good:
                     if select(n, tag) and healthy(n):
                         log.info("[%s] сервер «%s», отклик %d мс", n, names.get(tag), d)
+                        rank_now.set()                  # аварийный выбор берёт первый рабочий: следом ищем самый быстрый
                         return True
         log.error("[%s] ни один из %d серверов не прошёл проверку", n, len(order))
         return False
     finally:
         lk.release()
+
+
+def retest(n):
+    """Меряет отклик всех серверов профиля и переключается на самый быстрый, если он заметно лучше текущего (меньше на 30% и
+    минимум на 40 мс) или текущий не отвечает. Работает и при исправном сервере. -> True, если профиль работает."""
+    tg = list(ptags.get(n, []))
+    if n not in cfg["profiles"] or not alive() or not tg:
+        return False
+    with ThreadPoolExecutor(6) as ex:
+        res = sorted((d, t) for d, t in zip(ex.map(lambda t: node_delay(n, t), tg), tg) if d)
+    if not res:
+        return False
+    old = cur.get(n)
+    d_old = next((d for d, t in res if t == old), None)
+    d, tag = res[0]
+    if tag == old or not (d_old is None or (d < d_old * 0.7 and d_old - d >= 40)):
+        return d_old is not None
+    lk = fo_locks.setdefault(n, threading.Lock())
+    if not lk.acquire(blocking=False):                  # идёт аварийный подбор: не мешаем
+        return True
+    try:
+        if not select(n, tag):
+            return False
+        if not healthy(n):                              # быстрый, но рабочим не оказался: возвращаем прежний
+            if old:
+                select(n, old)
+            return False
+        log.info("[%s] быстрее сервер «%s»: %d мс вместо %s", n, names.get(tag), d, f"{d_old} мс" if d_old else "нет ответа")
+        return True
+    finally:
+        lk.release()
+
+
+def ranker():
+    """Раз в RETEST секунд и после каждой аварийной смены сервера ищет для каждого профиля сервер с лучшим откликом."""
+    time.sleep(45)                                      # дать профилям подняться
+    while RETEST > 0:
+        rank_now.wait(RETEST)
+        rank_now.clear()
+        for n in list(ptags):
+            try:
+                retest(n)
+            except Exception:  # noqa: BLE001
+                log.exception("[%s] поиск лучшего сервера не удался", n)
 
 
 # ───────────────────── подписки, профили, запросы доступа ─────────────────────
@@ -523,11 +586,11 @@ def register(name, body, approved=False):
         sub = sub or name
         set_sub(sub, {k: body.get(k) for k in ("url", "hwid", "device")})
     if sub not in cfg["subs"]:
-        if sub and (approved or AUTO_APPROVE or body.get("url")):
+        if sub and (approved or body.get("url")):
             raise ApiError(404, f"нет подписки «{sub}», список: GET /subs")
         sub = None                                      # подписки нет или не указана: единственная берётся сама, иначе выберет админ
-    if not sub and len(cfg["subs"]) == 1:
-        sub = next(iter(cfg["subs"]))
+    if not sub and cfg["subs"] and (len(cfg["subs"]) == 1 or AUTO_APPROVE):
+        sub = sorted(cfg["subs"])[0]                    # единственная подписка; при автодоступе и нескольких — первая по имени
     if not sub:
         if approved or AUTO_APPROVE:
             raise ApiError(400, "нужна подписка (sub), список: GET /subs")
@@ -765,6 +828,12 @@ def boot():
         log.exception("sing-box не поднялся")
     for n in list(ptags):
         threading.Thread(target=failover, args=(n, True), daemon=True).start()
+    for n, r in list(cfg["requests"].items()):           # запросы, дожидавшиеся админа, при автодоступе выдаются сразу
+        if AUTO_APPROVE and r.get("state", "pending") == "pending":
+            try:
+                approve(n)
+            except ApiError as ex:
+                log.warning("запрос %s не одобрен: %s", n, ex)
 
 
 def run():
@@ -779,6 +848,7 @@ def run():
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
     threading.Thread(target=boot, daemon=True).start()
     threading.Thread(target=maintenance, daemon=True).start()
+    threading.Thread(target=ranker, daemon=True).start()
     tgbot.start(sys.modules[__name__])
     if os.environ.get("SBHUB_MONITOR", "1") != "0":
         threading.Thread(target=monitor.run, args=(sys.modules[__name__],), daemon=True).start()
@@ -821,6 +891,7 @@ def install():
 def cli_call(method, path, body=None):
     r = api.request(method, f"http://127.0.0.1:{API_PORT}{path}", json=body, timeout=240)
     print(json.dumps(r.json(), ensure_ascii=False, indent=1))
+    return r.json()
 
 
 def main():
@@ -863,9 +934,11 @@ def main():
     elif args.cmd == "run":
         run()
     elif args.cmd == "add":
-        cli_call("PUT", f"/profiles/{args.name}", {**({"url": args.url} if args.url else {}),
-                                                   **({"sub": args.sub} if args.sub else {}),
-                                                   **({"port": args.port} if args.port else {})})
+        out = cli_call("PUT", f"/profiles/{args.name}", {**({"url": args.url} if args.url else {}),
+                                                         **({"sub": args.sub} if args.sub else {}),
+                                                         **({"port": args.port} if args.port else {})})
+        if out.get("pending"):                           # команду даёт админ: запрос одобряется сразу
+            cli_call("POST", f"/requests/{args.name}/approve")
     elif args.cmd == "list":
         cli_call("GET", "/status")
     elif args.cmd == "sub":

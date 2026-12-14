@@ -7,6 +7,7 @@ import os
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
@@ -117,15 +118,20 @@ def heal(h, via):
                 return
             tags = list(h.ptags.get(n, []))
             i0 = tags.index(h.cur[n]) + 1 if h.cur.get(n) in tags else 0
-            for tag in (tags[i0:] + tags[:i0])[:40]:
-                if not h.select(n, tag):
-                    continue
-                try:
-                    requests.get("https://api.telegram.org/", proxies=h.proxies_of(n), timeout=8)
-                except requests.RequestException:
-                    continue
-                log.info("tg: выход в Telegram через «%s», сервер «%s»", n, h.names.get(tag))
-                return
+            order, tg = tags[i0:] + tags[:i0], ["https://api.telegram.org/"]
+            with ThreadPoolExecutor(6) as ex:                # серверы проверяются по 6 сразу, быстрые первыми
+                for i in range(0, len(order), 6):
+                    chunk = order[i:i + 6]
+                    good = sorted((d, t) for d, t in zip(ex.map(lambda t: h.node_delay(n, t, tg), chunk), chunk) if d)
+                    for d, tag in good:
+                        if not h.select(n, tag):
+                            continue
+                        try:
+                            requests.get(tg[0], proxies=h.proxies_of(n), timeout=8)
+                        except requests.RequestException:
+                            continue
+                        log.info("tg: выход в Telegram через «%s», сервер «%s»", n, h.names.get(tag))
+                        return
             log.error("tg: ни один сервер профиля %s не открыл Telegram", n)
         finally:
             _heal_lock.release()
