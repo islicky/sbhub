@@ -11,6 +11,7 @@ sing-box обслуживает все профили. Всё хранится �
     python hub.py run                          запустить демон (для supervisor)
     python hub.py sub add ИМЯ ССЫЛКА [--hwid X --os X --os-version X --model X]   добавить или обновить подписку
     python hub.py sub list | sub refresh ИМЯ | sub remove ИМЯ
+    python hub.py hwid [ЗНАЧЕНИЕ|-] [--os X --os-version X --model X]   общий HWID для всех подписок (- сбрасывает)
     python hub.py requests | approve ИМЯ | deny ИМЯ                запросы программ на доступ
     python hub.py add ИМЯ --sub ПОДПИСКА [--port N]               добавить профиль вручную (или ИМЯ ССЫЛКА)
     python hub.py list | remove ИМЯ
@@ -128,13 +129,19 @@ def save():
         pass
 
 
+def sub_auth(s):
+    """HWID и данные устройства подписки: свои, а если не заданы, то общие для всех (cfg hwid и device)."""
+    dev = {**(cfg.get("device") or {}), **(s.get("device") or {})}
+    return s.get("hwid") or cfg.get("hwid") or None, dev or None
+
+
 def load_sub(sub, fetch=True):
     """Серверы подписки: свежие из сети, а при сбое (или fetch=False) сохранённый список."""
     cache = DATA / f"nodes-{sub}.json"
     s = cfg["subs"].get(sub) or {}
     if fetch and s.get("url"):
         try:
-            got, skipped = subparse.fetch_subscription(s["url"], s.get("hwid"), s.get("device"))
+            got, skipped = subparse.fetch_subscription(s["url"], *sub_auth(s))
             DATA.mkdir(exist_ok=True)
             cache.write_text(json.dumps(got, ensure_ascii=False), encoding="utf-8")
             log.info("[подписка %s] серверов %d, пропущено %d", sub, len(got), skipped)
@@ -397,7 +404,7 @@ def set_sub(name, data):
         raise ApiError(404, "нет такой подписки") if data.get("refresh") else ApiError(400, "нужна ссылка подписки (url)")
     if new != old or data.get("refresh") or not subnodes.get(name):
         try:
-            got, _ = subparse.fetch_subscription(new["url"], new.get("hwid"), new.get("device"))
+            got, _ = subparse.fetch_subscription(new["url"], *sub_auth(new))
         except Exception as e:  # noqa: BLE001
             raise ApiError(502, "подписка не загрузилась: " + clean_err(e, new["url"])[:300])
         if not got:
@@ -439,7 +446,7 @@ def delete_sub(name):
 
 def list_subs():
     """Подписки без ссылок: серверы, есть ли HWID, какие профили используют."""
-    return {n: {"servers": len(subnodes.get(n, [])), "hwid": bool(s.get("hwid")),
+    return {n: {"servers": len(subnodes.get(n, [])), "hwid": bool(sub_auth(s)[0]),
                 "profiles": sorted(k for k, p in cfg["profiles"].items() if p.get("sub") == n)}
             for n, s in cfg["subs"].items()}
 
@@ -596,6 +603,19 @@ def need(n):
         raise ApiError(404, "нет такого профиля")
 
 
+def hwid_set(body):
+    """Общий HWID и данные устройства для всех подписок (подписка может иметь свои). Пустой hwid сбрасывает. Серверы подписок
+    перезагружаются в фоне."""
+    with lock:
+        if "hwid" in body:
+            cfg["hwid"] = str(body["hwid"] or "").strip()
+        if "device" in body:
+            cfg["device"] = {k: v for k, v in (body["device"] or {}).items() if v}
+        save()
+    threading.Thread(target=refresh_all, daemon=True).start()
+    return {"hwid": bool(cfg.get("hwid")), "device": cfg.get("device") or {}}
+
+
 def tg_set(body):
     """Настройка пульта в Telegram: token, admins (список id), via (профиль для выхода в Telegram, "" — напрямую)."""
     t = dict(cfg.get("tg") or {})
@@ -653,6 +673,11 @@ def route(m, p, body):
         if len(p) == 2 and m == "DELETE":
             forget_request(p[1])
             return 200, {"ok": True}
+    if p == ["hwid"]:
+        if m == "PUT":
+            return 200, hwid_set(body)
+        if m == "GET":
+            return 200, {"hwid": bool(cfg.get("hwid")), "device": cfg.get("device") or {}}
     if p == ["tg"]:
         if m == "PUT":
             return 200, tg_set(body)
@@ -817,6 +842,11 @@ def main():
     s.add_argument("--os")
     s.add_argument("--os-version")
     s.add_argument("--model")
+    w = sub.add_parser("hwid", help="общий HWID для всех подписок")
+    w.add_argument("value", nargs="?")
+    w.add_argument("--os")
+    w.add_argument("--os-version")
+    w.add_argument("--model")
     sub.add_parser("requests", help="запросы программ на доступ")
     for cmd in ("approve", "deny"):
         sub.add_parser(cmd).add_argument("name")
@@ -853,6 +883,12 @@ def main():
             cli_call("POST", f"/subs/{args.name}/refresh")
         else:
             cli_call("DELETE", f"/subs/{args.name}")
+    elif args.cmd == "hwid":
+        dev = {k: v for k, v in (("x-device-os", args.os), ("x-ver-os", args.os_version),
+                                 ("x-device-model", args.model)) if v}
+        body = {**({"hwid": "" if args.value == "-" else args.value} if args.value is not None else {}),
+                **({"device": dev} if dev else {})}
+        cli_call("PUT" if body else "GET", "/hwid", body or None)
     elif args.cmd == "requests":
         cli_call("GET", "/requests")
     elif args.cmd in ("approve", "deny"):

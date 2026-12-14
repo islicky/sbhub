@@ -16,7 +16,7 @@ log = logging.getLogger("sbhub")
 PAGE = 8
 URL_RE = re.compile(r"https?://\S+")
 COMMANDS = [("menu", "главное меню"), ("sub", "добавить подписку: /sub ИМЯ ССЫЛКА"),
-            ("add", "добавить профиль: /add ИМЯ ПОДПИСКА [ПОРТ]"), ("help", "справка")]
+            ("add", "добавить профиль: /add ИМЯ ПОДПИСКА [ПОРТ]"), ("hwid", "общий HWID: /hwid ЗНАЧЕНИЕ"), ("help", "справка")]
 HELP = ("Пульт sbhub. /menu — главное меню. /sub ИМЯ ССЫЛКА [hwid=… os=… osVersion=… model=…] — добавить или обновить "
         "подписку, /add ИМЯ ПОДПИСКА [ПОРТ] — добавить профиль (сообщение со ссылкой удаляется). Подписки хранятся только "
         "здесь; программы просят доступ по имени подписки, запросы приходят сюда кнопками «Одобрить» и «Отклонить». "
@@ -265,8 +265,9 @@ class Bot:
     def s_subs(self):
         h = self.h
         rows = [b(f"🔑 {n} ({len(h.subnodes.get(n, []))})", f"b:{n}") for n in sorted(h.cfg["subs"])]
-        return ("<b>Подписки</b>\nСсылки и HWID хранятся только здесь, программы просят доступ по имени подписки:",
-                kb(*grid(rows), [b("➕ Добавить подписку", "bn")], [b("« Назад", "m")]))
+        return (f"<b>Подписки</b>\nСсылки и HWID хранятся только здесь, программы просят доступ сами. "
+                f"Общий HWID: {'задан' if h.cfg.get('hwid') else 'нет'}",
+                kb(*grid(rows), [b("➕ Добавить подписку", "bn"), b("🆔 Общий HWID", "hw")], [b("« Назад", "m")]))
 
     def s_sub(self, n):
         h = self.h
@@ -274,7 +275,7 @@ class Bot:
             return self.s_subs()
         s = h.cfg["subs"][n]
         use = sorted(k for k, p in h.cfg["profiles"].items() if p.get("sub") == n)
-        text = (f"<b>{e(n)}</b>\nСерверов: {len(h.subnodes.get(n, []))}\nHWID: {'задан' if s.get('hwid') else 'нет'}\n"
+        text = (f"<b>{e(n)}</b>\nСерверов: {len(h.subnodes.get(n, []))}\nHWID: {'свой' if s.get('hwid') else 'общий' if h.cfg.get('hwid') else 'нет'}\n"
                 f"Профили: {e(', '.join(use) or '—')}")
         return text, kb([b("🔄 Обновить", f"br:{n}"), b("🗑 Удалить", f"bd:{n}")], [b("« Назад", "bs")])
 
@@ -426,6 +427,21 @@ class Bot:
             return
         self.send(chat, f"✅ Подписка {e(a[0])}: серверов {r['servers']}", self.s_sub(a[0])[1])
 
+    def do_hwid(self, chat, a, msg=None):
+        """Общий HWID: ЗНАЧЕНИЕ [os=… osVersion=… model=…]; «-» сбрасывает HWID, одни os=… меняют только устройство."""
+        if not a:
+            self.send(chat, "Формат: <code>ЗНАЧЕНИЕ [os=… osVersion=… model=…]</code>, «-» сбрасывает")
+            return
+        self._drop(chat, msg)
+        val = None if "=" in a[0] else a[0]
+        rest = " ".join(a if val is None else a[1:])
+        g = lambda k: (re.search(rf"\b{k}=([^,\s]+)", rest) or [None, None])[1]
+        device = {key: g(k) for k, key in (("os", "x-device-os"), ("osVersion", "x-ver-os"), ("model", "x-device-model"))
+                  if g(k)}
+        self.h.hwid_set({**({"hwid": "" if val == "-" else val} if val is not None else {}),
+                         **({"device": device} if device else {})})
+        self.send(chat, "✅ Общий HWID обновлён, подписки перезагружаются", self.s_subs()[1])
+
     def do_sub_refresh(self, chat, mid, n):
         try:
             self.h.set_sub(n, {"refresh": True})
@@ -466,15 +482,15 @@ class Bot:
                 self.send(chat, t, m)
             elif cmd == "help":
                 self.send(chat, HELP)
-            elif cmd in ("add", "sub"):
-                fn = self.do_add if cmd == "add" else self.do_sub_add
+            elif cmd in ("add", "sub", "hwid"):
+                fn = {"add": self.do_add, "sub": self.do_sub_add, "hwid": self.do_hwid}[cmd]
                 threading.Thread(target=self.safe, args=(fn, chat, a), kwargs={"msg": msg}, daemon=True).start()
             else:
                 self.send(chat, "Не знаю такой команды: /menu")
         else:
             want = self.wait.pop(uid, None)
-            if want in ("add", "sub"):
-                fn = self.do_add if want == "add" else self.do_sub_add
+            if want in ("add", "sub", "hwid"):
+                fn = {"add": self.do_add, "sub": self.do_sub_add, "hwid": self.do_hwid}[want]
                 threading.Thread(target=self.safe, args=(fn, chat, text.split()), kwargs={"msg": msg}, daemon=True).start()
 
     def safe(self, fn, chat, *a, **kw):
@@ -527,6 +543,10 @@ class Bot:
             self.wait[uid] = "sub"
             scr(chat, mid, ("Пришли одним сообщением: <code>ИМЯ ССЫЛКА [hwid=… os=… osVersion=… model=…]</code>\n"
                             "Сообщение со ссылкой будет удалено.", kb([b("Отмена", "bs")])))
+        elif k == "hw":
+            self.wait[uid] = "hwid"
+            scr(chat, mid, ("Пришли одним сообщением: <code>ЗНАЧЕНИЕ [os=… osVersion=… model=…]</code>\n"
+                            "Общий для всех подписок, «-» сбрасывает. Сообщение будет удалено.", kb([b("Отмена", "bs")])))
         elif k == "br":
             scr(chat, mid, ("⏳ Обновляю подписку…", None))
             bg(lambda c: self.do_sub_refresh(c, mid, n))
