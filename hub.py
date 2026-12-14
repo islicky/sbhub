@@ -468,13 +468,13 @@ def request_access(name, sub, body):
     return {"name": name, "pending": True, "sub": sub, "message": "доступ ждёт одобрения админа sbhub"}
 
 
-def approve(name):
+def approve(name, sub=None):
     with lock:
         r = cfg["requests"].get(name)
     if not r:
         raise ApiError(404, "нет такого запроса")
     body = {k: r[k] for k in ("check", "keepalive", "port") if r.get(k) is not None}
-    body.update(sub=r["sub"], wait=False)
+    body.update(sub=sub or r.get("sub"), wait=False)
     out = register(name, body, approved=True)
     with lock:
         cfg["requests"].pop(name, None)
@@ -515,12 +515,16 @@ def register(name, body, approved=False):
     if body.get("url"):
         sub = sub or name
         set_sub(sub, {k: body.get(k) for k in ("url", "hwid", "device")})
-    if not sub:
-        if len(cfg["subs"]) != 1:
-            raise ApiError(400, "нужна подписка (sub), список: GET /subs")
-        sub = next(iter(cfg["subs"]))
     if sub not in cfg["subs"]:
-        raise ApiError(404, f"нет подписки «{sub}», список: GET /subs")
+        if sub and (approved or AUTO_APPROVE or body.get("url")):
+            raise ApiError(404, f"нет подписки «{sub}», список: GET /subs")
+        sub = None                                      # подписки нет или не указана: единственная берётся сама, иначе выберет админ
+    if not sub and len(cfg["subs"]) == 1:
+        sub = next(iter(cfg["subs"]))
+    if not sub:
+        if approved or AUTO_APPROVE:
+            raise ApiError(400, "нужна подписка (sub), список: GET /subs")
+        return request_access(name, None, body)
     if (name not in cfg["profiles"] or sub != old.get("sub")) and not (approved or AUTO_APPROVE or body.get("url")):
         return request_access(name, sub, body)
     if not subnodes.get(sub):
@@ -642,7 +646,7 @@ def route(m, p, body):
         if len(p) == 1 and m == "GET":
             return 200, {"requests": list_requests()}
         if len(p) == 3 and p[2] == "approve" and m == "POST":
-            return 200, approve(p[1])
+            return 200, approve(p[1], body.get("sub"))
         if len(p) == 3 and p[2] == "deny" and m == "POST":
             deny(p[1])
             return 200, {"ok": True}

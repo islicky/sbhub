@@ -31,29 +31,66 @@ def clean(text, token=None):
     return re.sub(r"bot\d+:[\w-]+", "bot***", text)
 
 
+class TgError(RuntimeError):
+    """Telegram ответил ошибкой (сеть при этом работает)."""
+
+
+_http = requests.Session()                              # соединения переиспользуются: без нового TLS через VPN на каждое нажатие
+_http.mount("https://", requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=16))
+
+
 def tg_call(token, method, proxies=None, http_timeout=15, files=None, **params):
-    try:
-        url = f"https://api.telegram.org/bot{token}/{method}"
-        r = requests.post(url, data=params, files=files, proxies=proxies, timeout=http_timeout) if files \
-            else requests.post(url, json=params, proxies=proxies, timeout=http_timeout)
-        data = r.json()
-    except (requests.RequestException, ValueError) as e:
-        raise RuntimeError(clean(f"{type(e).__name__}: {e}", token))
+    data = None
+    for attempt in (1, 2):                              # второй заход: соединение протухло после смены сервера
+        try:
+            url = f"https://api.telegram.org/bot{token}/{method}"
+            r = _http.post(url, data=params, files=files, proxies=proxies, timeout=http_timeout) if files \
+                else _http.post(url, json=params, proxies=proxies, timeout=http_timeout)
+            data = r.json()
+            break
+        except (requests.RequestException, ValueError) as e:
+            if attempt == 1 and isinstance(e, requests.ConnectionError) and not isinstance(e, requests.Timeout):
+                continue
+            raise RuntimeError(clean(f"{type(e).__name__}: {e}", token))
     if not data.get("ok"):
-        raise RuntimeError(f"Telegram {data.get('error_code')}: {data.get('description')}")
+        raise TgError(f"Telegram {data.get('error_code')}: {data.get('description')}")
     return data["result"]
+
+
+SELF = "sbhub"                                          # собственный профиль sbhub для выхода в Telegram
+_self_t = [0.0]
+
+
+def ensure_self(h):
+    """Есть подписка, но нет своего профиля: sbhub сам создаёт профиль «sbhub» для Telegram (без одобрения, не чаще раза в
+    5 минут) и подбирает ему сервер."""
+    if SELF in h.cfg["profiles"] or not h.cfg["subs"] or time.time() - _self_t[0] < 300:
+        return
+    _self_t[0] = time.time()
+
+    def work():
+        try:
+            h.register(SELF, {"sub": sorted(h.cfg["subs"])[0], "check": ["https://api.telegram.org/"], "wait": False},
+                       approved=True)
+            h.failover(SELF, True)
+        except Exception as ex:  # noqa: BLE001
+            log.warning("tg: свой профиль не создан: %s", clean(ex))
+
+    threading.Thread(target=work, daemon=True).start()
 
 
 def pick(h, via=None):
     """Профиль для выхода в Telegram: via из настроек, а при пустом или «auto» первый профиль без сбоев. None: sing-box не
     работает или профилей нет, тогда напрямую."""
+    if not (via and via != "auto" and via in h.cfg["profiles"]):
+        ensure_self(h)
     if not h.alive():
         return None
     import monitor                                      # monitor сам импортирует tgbot
     if via and via != "auto" and via in h.cfg["profiles"]:
         names = [via]
     else:
-        names = sorted(h.cfg["profiles"], key=lambda n: monitor.pstate.get(n) is False)
+        names = sorted(h.cfg["profiles"], key=lambda n: (monitor.pstate.get(n) is False, n != SELF))
     return next((n for n in names if n in h.ptags), None)
 
 
@@ -96,9 +133,26 @@ def heal(h, via):
     threading.Thread(target=work, daemon=True).start()
 
 
+def tg_request(h, token, method, via, http_timeout=15, **params):
+    """Вызов Telegram через VPN sbhub (если есть рабочий профиль). Сеть подвела: heal в фоне подбирает сервер, а сейчас одна
+    попытка напрямую (VPN мог сломаться, а Telegram открыт). Ошибки-ответы Telegram (TgError) не повторяются."""
+    px = via_proxies(h, via)
+    try:
+        return tg_call(token, method, px, http_timeout, **params)
+    except TgError:
+        raise
+    except RuntimeError:
+        heal(h, via)
+        if px is None:
+            raise
+        if method == "getUpdates":
+            params["timeout"] = 0
+        return tg_call(token, method, None, min(http_timeout, 15), **params)
+
+
 def check_token(h, token, via=None):
     """-> username бота; RuntimeError, если токен не принят или Telegram недоступен."""
-    return tg_call(token, "getMe", via_proxies(h, via)).get("username")
+    return tg_request(h, token, "getMe", via).get("username")
 
 
 def effective(h):
@@ -122,8 +176,8 @@ def notify(h, text, markup=None):
     ok = False
     for a in c["admins"]:
         try:
-            tg_call(c["token"], "sendMessage", via_proxies(h, c.get("via")), chat_id=a, text=text[:4000],
-                    parse_mode="HTML", disable_web_page_preview=True, **({"reply_markup": markup} if markup else {}))
+            tg_request(h, c["token"], "sendMessage", c.get("via"), chat_id=a, text=text[:4000],
+                       parse_mode="HTML", disable_web_page_preview=True, **({"reply_markup": markup} if markup else {}))
             ok = True
         except RuntimeError as ex:
             log.warning("tg: оповещение не отправлено: %s", ex)
@@ -133,8 +187,9 @@ def notify(h, text, markup=None):
 
 def request_notice(h, name, sub):
     """Программа просит доступ к подписке: оповещение админам с кнопками решения."""
-    notify(h, f"📨 Запрос на доступ: профиль <b>{html.escape(name)}</b> просит подписку <b>{html.escape(sub)}</b>",
-           kb([b("✅ Одобрить", f"ra:{name}"), b("⛔ Отклонить", f"rd:{name}")]))
+    what = f"подписку <b>{html.escape(sub)}</b>" if sub else "VPN (подписку не указала или такой нет)"
+    notify(h, f"📨 Запрос на доступ: профиль <b>{html.escape(name)}</b> просит {what}",
+           kb(*req_rows(h, name, sub)))
 def e(x):
     return html.escape(str(x))
 
@@ -151,6 +206,14 @@ def grid(buttons, per=2):
     return [buttons[i:i + per] for i in range(0, len(buttons), per)]
 
 
+def req_rows(h, n, sub):
+    """Кнопки решения по запросу. Подписка не указана: одобрение отдельной кнопкой на каждую подписку (номер в списке)."""
+    if sub:
+        return [[b(f"✅ {n}", f"ra:{n}"), b(f"⛔ {n}", f"rd:{n}"), b("🗑", f"rx:{n}")]]
+    return [[b(f"✅ {n} → {s}"[:40], f"ra:{n}:{i}")] for i, s in enumerate(sorted(h.cfg["subs"]))] + \
+           [[b(f"⛔ {n}", f"rd:{n}"), b("🗑", f"rx:{n}")]]
+
+
 class Bot:
     def __init__(self, h):
         self.h, self.offset, self.sig = h, 0, None
@@ -161,7 +224,13 @@ class Bot:
 
     def api(self, method, http_timeout=15, **params):
         c = self.conf()
-        return tg_call(c["token"], method, via_proxies(self.h, c.get("via")), http_timeout, **params)
+        return tg_request(self.h, c["token"], method, c.get("via"), http_timeout, **params)
+
+    def ack(self, cid):
+        try:
+            self.api("answerCallbackQuery", callback_query_id=cid)
+        except RuntimeError:
+            pass
 
     def send(self, chat, text, markup=None):
         try:
@@ -216,8 +285,9 @@ class Bot:
                     kb([b("« Назад", "m")]))
         lines, rows = ["<b>Запросы на доступ</b>"], []
         for n, r in sorted(rq.items()):
-            lines.append(f"{e(n)} → подписка {e(r['sub'])}: {'ждёт решения' if r.get('state', 'pending') == 'pending' else 'отклонён'}")
-            rows.append([b(f"✅ {n}", f"ra:{n}"), b(f"⛔ {n}", f"rd:{n}"), b("🗑", f"rx:{n}")])
+            lines.append(f"{e(n)} → подписка {e(r.get('sub') or 'любая (выбери кнопкой)')}: "
+                         f"{'ждёт решения' if r.get('state', 'pending') == 'pending' else 'отклонён'}")
+            rows += req_rows(self.h, n, r.get("sub"))
         return "\n".join(lines), kb(*rows, [b("« Назад", "m")])
 
     def s_proxy(self):
@@ -363,9 +433,9 @@ class Bot:
             self.send(chat, f"Не вышло: {e(ex)}")
         self.edit(chat, mid, self.s_sub(n))
 
-    def do_request(self, chat, mid, n, ok):
+    def do_request(self, chat, mid, n, ok, sub=None):
         try:
-            self.h.approve(n) if ok else self.h.deny(n)
+            self.h.approve(n, sub) if ok else self.h.deny(n)
         except self.h.ApiError as ex:
             self.send(chat, f"Не вышло: {e(ex)}")
         self.edit(chat, mid, self.s_requests())
@@ -417,16 +487,15 @@ class Bot:
     def on_callback(self, cb):
         chat, mid = cb["message"]["chat"]["id"], cb["message"]["message_id"]
         uid = (cb.get("from") or {}).get("id")
-        try:
-            self.api("answerCallbackQuery", callback_query_id=cb["id"])
-        except RuntimeError:
-            pass
+        threading.Thread(target=self.ack, args=(cb["id"],), daemon=True).start()      # ответ на нажатие параллельно с экраном
         if not self.admin(uid):
             return
         d = (cb.get("data") or "").split(":")
         k, n = d[0], d[1] if len(d) > 1 else ""
         scr = self.edit
         bg = lambda fn, *a: threading.Thread(target=self.safe, args=(fn, chat, *a), daemon=True).start()
+        # медленный экран (подпроцесс): сразу «⏳», готовый экран собирается в потоке
+        slow = lambda fn, *a: (scr(chat, mid, ("⏳ Загружаю…", None)), bg(lambda c: self.edit(c, mid, fn(*a))))
         if k == "m":
             scr(chat, mid, self.s_main())
         elif k == "px":
@@ -473,7 +542,9 @@ class Bot:
             scr(chat, mid, self.s_requests())
         elif k in ("ra", "rd"):
             scr(chat, mid, ("⏳ Применяю решение…", None))
-            bg(lambda c: self.do_request(c, mid, n, k == "ra"))
+            subs = sorted(self.h.cfg["subs"])
+            sub = subs[int(d[2])] if len(d) > 2 and d[2].isdigit() and int(d[2]) < len(subs) else None
+            bg(lambda c: self.do_request(c, mid, n, k == "ra", sub))
         elif k == "rx":
             try:
                 self.h.forget_request(n)
@@ -490,7 +561,7 @@ class Bot:
                 pass
             scr(chat, mid, self.s_proxy())
         elif k == "svs":
-            scr(chat, mid, self.s_services())
+            slow(self.s_services)
         elif k == "s":
             scr(chat, mid, self.s_service(n))
         elif k == "sa":
@@ -499,13 +570,14 @@ class Bot:
             scr(chat, mid, (f"⏳ {e(d[2])} «{e(n)}»…", None))
             bg(lambda c: self.do_service(c, mid, n, d[2]))
         elif k == "sys":
-            scr(chat, mid, self.s_sys())
+            slow(self.s_sys)
         elif k == "lg":
             scr(chat, mid, self.s_logs())
         elif k == "l":
-            scr(chat, mid, self.s_log(":".join(d[1:])))
+            src = ":".join(d[1:])
+            slow(self.s_log, src) if src.startswith("s:") else scr(chat, mid, self.s_log(src))
         elif k == "ck":
-            scr(chat, mid, self.s_check())
+            slow(self.s_check)
         elif k == "nt":
             with self.h.lock:
                 t = dict(self.h.cfg.get("tg") or {})
@@ -544,7 +616,7 @@ class Bot:
                 heal(self.h, c.get("via"))
                 if fails in (1, 10) or fails % 60 == 0:
                     log.warning("tg: %s", clean(ex, c.get("token")))
-                time.sleep(min(5 * fails, 60))
+                time.sleep(min(2 * fails, 15))
 
 
 def start(h):

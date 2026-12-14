@@ -21,14 +21,20 @@ def _run(args, timeout=60):
     return r.returncode, (r.stdout + r.stderr).strip()
 
 
+_svc = [0.0, []]                 # кэш services(): время и строки (меню не ждёт supervisorctl при каждом нажатии)
+
+
 def services():
     """-> [(имя, состояние, пояснение)] из supervisorctl status; [] если supervisor недоступен."""
+    if time.time() - _svc[0] < 5:
+        return list(_svc[1])
     rc, out = _run([SUP, "status"], 20)
     rows = []
     for line in out.splitlines():
         p = line.split(None, 2)
         if len(p) >= 2 and p[1].isupper():
             rows.append((p[0], p[1], p[2] if len(p) > 2 else ""))
+    _svc[0], _svc[1] = (time.time() if rows else 0.0), rows
     return rows
 
 
@@ -37,6 +43,7 @@ def action(name, act):
     if act not in ACTIONS or name not in [s[0] for s in services()]:
         return False, "нет такой службы или действия"
     rc, out = _run([SUP, act, name], 90)
+    _svc[0] = 0.0                                       # состояние изменилось: кэш недействителен
     if rc == 0:
         EXPECTED.add(name) if act == "stop" else EXPECTED.discard(name)
         QUIET[name] = time.time() + 120

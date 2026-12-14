@@ -89,7 +89,9 @@ class Hub:
         """Синхронно: проверить профиль и при необходимости сменить сервер. -> True, если работает."""
         try:
             return bool(_req("POST", f"/profiles/{self.name}/failover", {"check": check}, timeout=240).get("ok"))
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError) as e:
+            if isinstance(e, OSError) or "sbhub 404" in str(e):      # демон лёг или забыл профиль: зарегистрироваться заново
+                self._ok, self._try = False, 0.0
             return False
 
     def nudge(self, reason=""):
