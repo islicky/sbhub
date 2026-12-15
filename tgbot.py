@@ -11,13 +11,15 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
+import gitops
 import sysctl
 
 log = logging.getLogger("sbhub")
 PAGE = 8
 URL_RE = re.compile(r"https?://\S+")
 COMMANDS = [("menu", "главное меню"), ("sub", "добавить подписку: /sub ИМЯ ССЫЛКА"),
-            ("add", "добавить профиль: /add ИМЯ ПОДПИСКА [ПОРТ]"), ("hwid", "общий HWID: /hwid ЗНАЧЕНИЕ"), ("help", "справка")]
+            ("add", "добавить профиль: /add ИМЯ ПОДПИСКА [ПОРТ]"), ("hwid", "общий HWID: /hwid ЗНАЧЕНИЕ"),
+            ("git", "обновление ботов из git"), ("gitauth", "логин и токен git: /gitauth ЛОГИН ТОКЕН"), ("help", "справка")]
 HELP = ("Пульт sbhub. /menu — главное меню. /sub ИМЯ ССЫЛКА [hwid=… os=… osVersion=… model=…] — добавить или обновить "
         "подписку, /add ИМЯ ПОДПИСКА [ПОРТ] — добавить профиль (сообщение со ссылкой удаляется). Подписки хранятся только "
         "здесь; программы просят доступ по имени подписки, запросы приходят сюда кнопками «Одобрить» и «Отклонить». "
@@ -264,8 +266,9 @@ class Bot:
                 + (f"\n📨 Запросов на доступ: {pend}" if pend else ""))
         on = self.conf().get("notify", True)
         return text, kb([b("🔑 Подписки", "bs"), b("🌐 Профили", "px")],
-                        [b(f"📨 Запросы{f' ({pend})' if pend else ''}", "rq"), b("⚙️ Службы", "svs")],
+                        [*([] if self.h.AUTO_APPROVE else [b(f"📨 Запросы{f' ({pend})' if pend else ''}", "rq")]), b("⚙️ Службы", "svs")],
                         [b("📊 Сервер", "sys"), b("📜 Логи", "lg")],
+                        [b("🔀 Обновление (git)", "gt")],
                         [b("🩺 Проверка", "ck"), b(f"🔔 Уведомления: {'вкл' if on else 'выкл'}", "nt")])
 
     def s_subs(self):
@@ -373,6 +376,34 @@ class Bot:
         return f"<b>{e(title)}</b>\n<pre>{e(text[-3000:] or '(пусто)')}</pre>", kb(
             [b("🔄 Обновить", f"l:{src}"), b("📎 Файлом", f"lf:{src}")], [b("« Назад", back)])
 
+    def git_auth(self):
+        """(логин, токен) git: SBHUB_GIT_USER и SBHUB_GIT_TOKEN из .env сильнее data/hub.json (cfg["git"])."""
+        c = self.h.cfg.get("git") or {}
+        return (os.environ.get("SBHUB_GIT_USER") or c.get("user"), os.environ.get("SBHUB_GIT_TOKEN") or c.get("token"))
+
+    def s_git(self):
+        rows = gitops.repos(True)
+        u, t = self.git_auth()
+        head = f"<b>Обновление из git</b>\nДанные входа: {'заданы (' + e(u) + ')' if u and t else 'не заданы'}"
+        if not rows:
+            return head + "\nРепозитории ботов не найдены: нужен запущенный supervisor и боты в папках с .git.", kb(
+                [b("🔑 Логин и токен", "gk"), b("🔄 Повторить", "gt")], [b("« Назад", "m")])
+        lines = [f"• <b>{e(r['name'])}</b>: {e(', '.join(r['services']))}" for r in rows]
+        return head + "\n\n" + "\n".join(lines), kb(
+            *grid([b(f"📁 {r['name']}"[:40], f"gr:{r['id']}") for r in rows]),
+            [b("🔑 Логин и токен", "gk"), b("🔄 Повторить", "gt")], [b("« Назад", "m")])
+
+    def s_repo(self, rid):
+        r = gitops.find(rid)
+        if not r:
+            return self.s_git()
+        i = gitops.info(r["path"], self.git_auth())
+        text = (f"<b>{e(r['name'])}</b>\n<code>{e(r['path'])}</code>\nСлужбы: {e(', '.join(r['services']))}\n"
+                f"Ветка: {e(i['branch'])}\nRemote: {e(i['remote'])}\nКоммит: {e(i['last'])}\nСтатус: {e(i['track'])}"
+                + (f"\n⚠️ Локальных изменений: {len(i['dirty'])}\n<pre>{e(chr(10).join(i['dirty'][:8]))}</pre>" if i["dirty"] else ""))
+        return text, kb([b("🔍 Проверить", f"gc:{rid}"), b("⬇️ Git pull", f"gp:{rid}")],
+                        [b("⬇️ Pull + перезапуск служб", f"gq:{rid}")], [b("« Назад", "gt")])
+
     def confirm(self, text, yes, no):
         return text, kb([b("Да", yes), b("Отмена", no)])
 
@@ -467,6 +498,57 @@ class Bot:
         self.edit(chat, mid, self.s_service(n))
         self.send(chat, f"{'✅' if ok else '❌'} {e(n)}: {e(act)}\n<pre>{e(out[-800:])}</pre>")
 
+    def do_git_auth(self, chat, a, msg=None):
+        """Логин и токен git: ЛОГИН ТОКЕН; «-» стирает сохранённые. Сообщение с токеном удаляется."""
+        self._drop(chat, msg)
+        if a == ["-"]:
+            with self.h.lock:
+                self.h.cfg.pop("git", None)
+                self.h.save()
+            self.send(chat, "✅ Данные входа git стёрты", self.s_git()[1])
+            return
+        if len(a) != 2:
+            self.send(chat, "Формат: <code>ЛОГИН ТОКЕН</code>, «-» стирает")
+            return
+        with self.h.lock:
+            self.h.cfg["git"] = {"user": a[0], "token": a[1]}
+            self.h.save()
+        self.send(chat, f"✅ Данные входа git сохранены ({e(a[0])}). Сообщение с токеном удалено.", self.s_git()[1])
+
+    def git_report(self, chat, rid, title, ok, out):
+        """Ответ git как есть. Не хватило логина или токена: кнопка ввода."""
+        auth = not ok and gitops.needs_auth(out)
+        self.send(chat, f"{'✅' if ok else '❌'} {e(title)}\n<pre>{e(out[-3000:])}</pre>"
+                        + ("\n🔑 Git просит доступ: логин и токен не заданы или не подошли." if auth else ""),
+                  kb(*([[b("🔑 Ввести логин и токен", "gk")]] if auth else []), [b("📁 Репозиторий", f"gr:{rid}")]))
+
+    def do_git_check(self, chat, mid, rid):
+        r = gitops.find(rid)
+        if not r:
+            self.edit(chat, mid, self.s_git())
+            return
+        ok, out = gitops.check(r["path"], self.git_auth())
+        self.edit(chat, mid, self.s_repo(rid))
+        self.git_report(chat, rid, f"{r['name']}: git fetch", ok, out)
+
+    def do_git_pull(self, chat, mid, rid, restart=False):
+        r = gitops.find(rid)
+        if not r:
+            self.edit(chat, mid, self.s_git())
+            return
+        ok, out = gitops.pull(r["path"], self.git_auth())
+        self.edit(chat, mid, self.s_repo(rid))
+        self.git_report(chat, rid, f"{r['name']}: git pull", ok, out)
+        if not (ok and restart):
+            return
+        me = gitops.self_services()                     # службу с самим sbhub перезапускаем последней
+        for n in sorted(r["services"], key=lambda n: n in me):
+            if n in me:
+                self.send(chat, f"🔄 Перезапускаю {e(n)} (в ней работает пульт, он вернётся сам)")
+            res, o = sysctl.action(n, "restart")
+            if n not in me:
+                self.send(chat, f"{'✅' if res else '❌'} {e(n)}: restart\n<pre>{e(o[-500:])}</pre>")
+
     # ───────── приём ─────────
     def admin(self, uid):
         return uid in (self.conf().get("admins") or [])
@@ -488,15 +570,18 @@ class Bot:
                 self.send(chat, t, m)
             elif cmd == "help":
                 self.send(chat, HELP)
-            elif cmd in ("add", "sub", "hwid"):
-                fn = {"add": self.do_add, "sub": self.do_sub_add, "hwid": self.do_hwid}[cmd]
+            elif cmd == "git":
+                t, m = self.s_git()
+                self.send(chat, t, m)
+            elif cmd in ("add", "sub", "hwid", "gitauth"):
+                fn = {"add": self.do_add, "sub": self.do_sub_add, "hwid": self.do_hwid, "gitauth": self.do_git_auth}[cmd]
                 threading.Thread(target=self.safe, args=(fn, chat, a), kwargs={"msg": msg}, daemon=True).start()
             else:
                 self.send(chat, "Не знаю такой команды: /menu")
         else:
             want = self.wait.pop(uid, None)
-            if want in ("add", "sub", "hwid"):
-                fn = {"add": self.do_add, "sub": self.do_sub_add, "hwid": self.do_hwid}[want]
+            if want in ("add", "sub", "hwid", "gitauth"):
+                fn = {"add": self.do_add, "sub": self.do_sub_add, "hwid": self.do_hwid, "gitauth": self.do_git_auth}[want]
                 threading.Thread(target=self.safe, args=(fn, chat, text.split()), kwargs={"msg": msg}, daemon=True).start()
 
     def safe(self, fn, chat, *a, **kw):
@@ -602,6 +687,25 @@ class Bot:
         elif k == "l":
             src = ":".join(d[1:])
             slow(self.s_log, src) if src.startswith("s:") else scr(chat, mid, self.s_log(src))
+        elif k == "gt":
+            slow(self.s_git)
+        elif k == "gr":
+            slow(self.s_repo, n)
+        elif k == "gk":
+            self.wait[uid] = "gitauth"
+            scr(chat, mid, ("Пришли одним сообщением: <code>ЛОГИН ТОКЕН</code>, «-» стирает сохранённые.\n"
+                            "Сообщение с токеном будет удалено.", kb([b("Отмена", "gt")])))
+        elif k == "gc":
+            scr(chat, mid, ("⏳ git fetch…", None))
+            bg(lambda c: self.do_git_check(c, mid, n))
+        elif k == "gp":
+            scr(chat, mid, ("⏳ git pull…", None))
+            bg(lambda c: self.do_git_pull(c, mid, n))
+        elif k == "gq":
+            scr(chat, mid, self.confirm("git pull и перезапуск всех служб этого репозитория?", f"gqy:{n}", f"gr:{n}"))
+        elif k == "gqy":
+            scr(chat, mid, ("⏳ git pull…", None))
+            bg(lambda c: self.do_git_pull(c, mid, n, True))
         elif k == "ck":
             slow(self.s_check)
         elif k == "nt":

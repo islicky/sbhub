@@ -28,9 +28,25 @@ MEM_PCT, DISK_PCT, BAT_PCT = _int("SBHUB_ALERT_MEM", 90), _int("SBHUB_ALERT_DISK
 IGNORE = {x.strip() for x in os.environ.get("SBHUB_IGNORE", "").split(",") if x.strip()}      # службы без оповещений
 BAD = {"FATAL", "BACKOFF", "EXITED", "UNKNOWN"}
 
-pstate = {}                    # профиль -> результат последней проверки (пишет плановая проверка в hub.py)
-_pid, _streak, _sent, _bad = {}, {}, {}, {}
+FAILS = max(1, _int("SBHUB_PROFILE_FAILS", 3))         # плановых проверок профиля подряд без сервера до статуса «сбой»
+
+pstate = {}                    # профиль -> результат плановой проверки (False только после FAILS неудач подряд)
+_pid, _streak, _sent, _bad, _pfail = {}, {}, {}, {}, {}
 e = html.escape
+
+
+def record(n, ok):
+    """Результат плановой проверки профиля (hub.maintenance). None: проверка не проводилась (идёт подбор), статус не меняется.
+    Один сбой не считается проблемой: раз в 2 минуты случайный таймаут проверочного адреса не должен будить админа, а бот при
+    этом работает. Статус «нет сервера» ставится только после FAILS неудач подряд."""
+    if ok is None:
+        return
+    if ok:
+        _pfail[n], pstate[n] = 0, True
+        return
+    _pfail[n] = _pfail.get(n, 0) + 1
+    if _pfail[n] >= FAILS:
+        pstate[n] = False
 
 
 def check(h):
@@ -83,9 +99,15 @@ def tick(h):
     for k in list(_streak):
         if k not in probs:
             _streak.pop(k)
-    for k, text in probs.items():
+    for k, text in list(probs.items()):
         _streak[k] = _streak.get(k, 0) + 1
         if _streak[k] < AFTER:
+            continue
+        if k.startswith("px:") and k not in _bad and h.healthy(k[3:]):
+            # последняя проверка перед оповещением: профиль на деле работает, значит сбой был ложным
+            pstate[k[3:]], _pfail[k[3:]] = True, 0
+            probs.pop(k)
+            _streak.pop(k, None)
             continue
         if k not in _bad or now - _sent.get(k, 0) > COOLDOWN:
             msgs.append(f"⚠️ {text}")

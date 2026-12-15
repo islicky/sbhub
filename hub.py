@@ -69,7 +69,10 @@ lock = threading.RLock()
 AUTO_APPROVE = os.environ.get("SBHUB_AUTO_APPROVE", "1") == "1"      # 1 (по умолчанию): сервисы доверенные, доступ выдаётся сразу
 DENY_SECONDS = 3600                                                  # столько отклонённая программа не может просить снова
 RETEST = int(os.environ.get("SBHUB_RETEST") or 900)                  # период поиска сервера с лучшим откликом, с (0: выключено)
+PING_HIGH = int(os.environ.get("SBHUB_PING_HIGH") or 850)            # «большой пинг»: средний отклик на проверочный адрес, мс
+RETEST_FAST = int(os.environ.get("SBHUB_RETEST_FAST") or 120)        # период поиска, пока у текущего сервера большой пинг, с (0: выключено)
 rank_now = threading.Event()                                         # внеочередной поиск лучшего сервера
+slow = {}                                                            # профиль -> у текущего сервера большой пинг
 cfg = {"profiles": {}, "subs": {}, "requests": {}, "tg": {}}
 # profiles: имя -> {sub, port, check, keepalive, last}; subs: имя -> {url, hwid, device};
 # requests: имя профиля -> {sub, state, ts, check, keepalive, port}; tg: {token, admins, via, notify}
@@ -365,12 +368,13 @@ def select(n, tag):
 
 def failover(n, check=True):
     """Если профиль не открывает свои проверочные адреса, перебирает его серверы по кругу (по 6 за раз), пока не найдёт
-    рабочий. check=False: подобрать без проверки текущего. -> True, если профиль работает."""
+    рабочий. check=False: подобрать без проверки текущего. -> True, если профиль работает; None, если подбор уже идёт
+    (результата нет, это не сбой; для вызывающих None так же ложно, как False)."""
     if n not in cfg["profiles"]:
         return False
     lk = fo_locks.setdefault(n, threading.Lock())
     if not lk.acquire(blocking=False):
-        return False
+        return None
     try:
         tg = list(ptags.get(n, []))
         if not alive() or not tg:
@@ -408,6 +412,8 @@ def retest(n):
     old = cur.get(n)
     d_old = next((d for d, t in res if t == old), None)
     d, tag = res[0]
+    per = max(1, len(checks(n)) // 2 + 1)                # node_delay суммирует отклики нужного числа адресов
+    slow[n] = d_old is not None and d_old / per > PING_HIGH
     if tag == old or not (d_old is None or (d < d_old * 0.7 and d_old - d >= 40)):
         return d_old is not None
     lk = fo_locks.setdefault(n, threading.Lock())
@@ -420,6 +426,7 @@ def retest(n):
             if old:
                 select(n, old)
             return False
+        slow[n] = d / per > PING_HIGH
         log.info("[%s] быстрее сервер «%s»: %d мс вместо %s", n, names.get(tag), d, f"{d_old} мс" if d_old else "нет ответа")
         return True
     finally:
@@ -427,10 +434,12 @@ def retest(n):
 
 
 def ranker():
-    """Раз в RETEST секунд и после каждой аварийной смены сервера ищет для каждого профиля сервер с лучшим откликом."""
+    """Раз в RETEST секунд и после каждой аварийной смены сервера ищет для каждого профиля сервер с лучшим откликом. Пока у
+    текущего сервера какого-либо профиля большой пинг (slow), поиск идёт чаще: раз в RETEST_FAST секунд, пока не найдётся лучший."""
     time.sleep(45)                                      # дать профилям подняться
     while RETEST > 0:
-        rank_now.wait(RETEST)
+        fast = RETEST_FAST > 0 and any(slow.get(n) for n in cfg["profiles"])
+        rank_now.wait(min(RETEST, RETEST_FAST) if fast else RETEST)
         rank_now.clear()
         for n in list(ptags):
             try:
@@ -613,7 +622,7 @@ def register(name, body, approved=False):
             apply()
         except RuntimeError as e:
             raise ApiError(500, str(e))
-    ready = failover(name, True) if body.get("wait", True) else False
+    ready = bool(failover(name, True)) if body.get("wait", True) else False
     return {**info(name), "ready": ready}
 
 
@@ -652,7 +661,7 @@ def maintenance():
                 t_check = time.time()
                 for n in list(ptags):
                     if cfg["profiles"].get(n, {}).get("keepalive", True):
-                        monitor.pstate[n] = failover(n)
+                        monitor.record(n, failover(n))
             if time.time() - t_sub > 6 * 3600:
                 t_sub = time.time()
                 refresh_all()
@@ -768,7 +777,7 @@ def route(m, p, body):
         elif len(p) == 3:
             need(n)
             if p[2] == "failover" and m == "POST":
-                return 200, {"ok": failover(n, body.get("check", True)), **info(n)}
+                return 200, {"ok": bool(failover(n, body.get("check", True))), **info(n)}
             if p[2] == "nodes" and m == "GET":
                 return 200, {"nodes": [{"tag": t, "name": names.get(t), "current": t == cur.get(n)}
                                        for t in ptags.get(n, [])]}
