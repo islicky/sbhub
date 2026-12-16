@@ -71,8 +71,12 @@ DENY_SECONDS = 3600                                                  # стол�
 RETEST = int(os.environ.get("SBHUB_RETEST") or 900)                  # период поиска сервера с лучшим откликом, с (0: выключено)
 PING_HIGH = int(os.environ.get("SBHUB_PING_HIGH") or 850)            # «большой пинг»: средний отклик на проверочный адрес, мс
 RETEST_FAST = int(os.environ.get("SBHUB_RETEST_FAST") or 120)        # период поиска, пока у текущего сервера большой пинг, с (0: выключено)
+PROBES = max(1, int(os.environ.get("SBHUB_PROBES") or 4))            # проверок серверов одновременно (на весь демон)
+probe_slots = threading.BoundedSemaphore(PROBES)
 rank_now = threading.Event()                                         # внеочередной поиск лучшего сервера
 slow = {}                                                            # профиль -> у текущего сервера большой пинг
+rank = {}                                                            # профиль -> {ключ сервера: отклик} последнего замера
+NET_PROBES = ("1.1.1.1", "8.8.8.8", "77.88.8.8")                     # по ним отличаем «нет сети» от «лежат серверы»
 cfg = {"profiles": {}, "subs": {}, "requests": {}, "tg": {}}
 # profiles: имя -> {sub, port, check, keepalive, last}; subs: имя -> {url, hwid, device};
 # requests: имя профиля -> {sub, state, ts, check, keepalive, port}; tg: {token, admins, via, notify}
@@ -88,6 +92,7 @@ logf = None
 fo_locks = {}
 api = requests.Session()
 api.trust_env = False
+api.mount("http://", requests.adapters.HTTPAdapter(pool_maxsize=32))
 
 
 class ApiError(Exception):
@@ -125,13 +130,20 @@ def migrate():
         save()
 
 
-def save():
+def write_atomic(path, text):
+    """Обрыв во время записи не должен портить файл: пишем рядом и подменяем."""
     DATA.mkdir(exist_ok=True)
-    CONF_HUB.write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp = path.with_name(f"{path.name}.{threading.get_ident()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
     try:
-        os.chmod(CONF_HUB, 0o600)                # в файле токен бота и ссылки подписок
+        os.chmod(tmp, 0o600)                     # в файлах токен бота, ссылки подписок и ключи серверов
     except OSError:
         pass
+    os.replace(tmp, path)
+
+
+def save():
+    write_atomic(CONF_HUB, json.dumps(cfg, ensure_ascii=False, indent=1))
 
 
 def sub_auth(s):
@@ -147,8 +159,9 @@ def load_sub(sub, fetch=True):
     if fetch and s.get("url"):
         try:
             got, skipped = subparse.fetch_subscription(s["url"], *sub_auth(s))
-            DATA.mkdir(exist_ok=True)
-            cache.write_text(json.dumps(got, ensure_ascii=False), encoding="utf-8")
+            if all(o.get("server") in ("0.0.0.0", "127.0.0.1") for o, _ in got):
+                raise RuntimeError("вместо серверов заглушки")
+            write_atomic(cache, json.dumps(got, ensure_ascii=False))
             log.info("[подписка %s] серверов %d, пропущено %d", sub, len(got), skipped)
             return got
         except Exception as e:  # noqa: BLE001
@@ -278,9 +291,11 @@ def build():
         m = re.search(r"outbounds?\[(\d+)\]", out)
         if not m or int(m[1]) >= len(flat):
             raise RuntimeError("sing-box отклонил конфиг: " + out[-300:])
-        n, o, nm = flat.pop(int(m[1]))
-        nodes[n] = [x for x in nodes[n] if x[0] is not o]
-        log.warning("[%s] сервер «%s» отклонён sing-box: %s", n, nm, out[-150:])
+        _, o, nm = flat[int(m[1])]
+        flat = [x for x in flat if x[1] is not o]           # сервер общий: убираем сразу у всех профилей
+        for n in nodes:
+            nodes[n] = [x for x in nodes[n] if x[0] is not o]
+        log.warning("сервер «%s» отклонён sing-box: %s", nm, out[-150:])
     raise RuntimeError("слишком много отклонённых серверов")
 
 
@@ -337,7 +352,8 @@ def node_delay(n, tag, urls=None):
     need, ok, bad = len(urls) // 2 + 1, [], 0
     for url in urls:
         try:
-            r = call("GET", f"/proxies/{tag}/delay", params={"url": url, "timeout": 6000}, timeout=10)
+            with probe_slots:                               # общий лимит: подборы и замеры не забивают канал
+                r = call("GET", f"/proxies/{tag}/delay", params={"url": url, "timeout": 3000}, timeout=5)
             d = r.json().get("delay") if r.ok else None
         except (requests.RequestException, ValueError):
             d = None
@@ -366,8 +382,34 @@ def select(n, tag):
     return ok
 
 
+def online():
+    """Есть ли на устройстве сеть (напрямую, без VPN и без DNS)."""
+    for host in NET_PROBES:
+        try:
+            socket.create_connection((host, 443), 3).close()
+            return True
+        except OSError:
+            pass
+    return False
+
+
+def drop(n=None):
+    """Закрывает открытые соединения профиля (или все): иначе клиенты висят на мёртвом сервере до своего таймаута."""
+    try:
+        for c in call("GET", "/connections").json().get("connections") or []:
+            if n is None or f"sel-{n}" in c.get("chains", []):
+                call("DELETE", f"/connections/{c['id']}")
+    except (requests.RequestException, ValueError, KeyError):
+        pass
+
+
+def recheck():
+    for n in list(ptags):
+        threading.Thread(target=failover, args=(n, True), daemon=True).start()
+
+
 def failover(n, check=True):
-    """Если профиль не открывает свои проверочные адреса, перебирает его серверы по кругу (по 6 за раз), пока не найдёт
+    """Если профиль не открывает свои проверочные адреса, перебирает его серверы по кругу (по PROBES за раз), пока не найдёт
     рабочий. check=False: подобрать без проверки текущего. -> True, если профиль работает; None, если подбор уже идёт
     (результата нет, это не сбой; для вызывающих None так же ложно, как False)."""
     if n not in cfg["profiles"]:
@@ -381,18 +423,25 @@ def failover(n, check=True):
             return False
         if check and healthy(n):
             return True
+        if not online():                                    # нет сети: серверы перебирать бессмысленно
+            return None
         log.warning("[%s] ищу рабочий сервер среди %d", n, len(tg))
         i0 = tg.index(cur[n]) + 1 if cur.get(n) in tg else 0
-        order = tg[i0:] + tg[:i0]
-        with ThreadPoolExecutor(6) as ex:
-            for i in range(0, len(order), 6):
-                chunk = order[i:i + 6]
+        best = rank.get(n, {})                              # сначала быстрые по последнему замеру, текущий в конце
+        order = sorted(tg[i0:] + tg[:i0], key=lambda t: (t == cur.get(n), best.get(keys.get(t), 10 ** 9)))
+        started = proc
+        with ThreadPoolExecutor(PROBES) as ex:
+            for i in range(0, len(order), PROBES):
+                chunk = order[i:i + PROBES]
                 good = sorted((d, t) for d, t in zip(ex.map(lambda t: node_delay(n, t), chunk), chunk) if d)
                 for d, tag in good:
                     if select(n, tag) and healthy(n):
                         log.info("[%s] сервер «%s», отклик %d мс", n, names.get(tag), d)
+                        drop(n)
                         rank_now.set()                  # аварийный выбор берёт первый рабочий: следом ищем самый быстрый
                         return True
+        if proc is not started or not online():             # перезапуск sing-box или пропала сеть: результат неверен
+            return None
         log.error("[%s] ни один из %d серверов не прошёл проверку", n, len(order))
         return False
     finally:
@@ -403,12 +452,13 @@ def retest(n):
     """Меряет отклик всех серверов профиля и переключается на самый быстрый, если он заметно лучше текущего (меньше на 30% и
     минимум на 40 мс) или текущий не отвечает. Работает и при исправном сервере. -> True, если профиль работает."""
     tg = list(ptags.get(n, []))
-    if n not in cfg["profiles"] or not alive() or not tg:
+    if n not in cfg["profiles"] or not alive() or not tg or not online():
         return False
-    with ThreadPoolExecutor(6) as ex:
+    with ThreadPoolExecutor(PROBES) as ex:
         res = sorted((d, t) for d, t in zip(ex.map(lambda t: node_delay(n, t), tg), tg) if d)
     if not res:
         return False
+    rank[n] = {keys.get(t): d for d, t in res}
     old = cur.get(n)
     d_old = next((d for d, t in res if t == old), None)
     d, tag = res[0]
@@ -416,6 +466,11 @@ def retest(n):
     slow[n] = d_old is not None and d_old / per > PING_HIGH
     if tag == old or not (d_old is None or (d < d_old * 0.7 and d_old - d >= 40)):
         return d_old is not None
+    again = node_delay(n, old) if old else None             # повторный замер: разовый скачок не повод менять сервер
+    d = node_delay(n, tag)
+    if d is None or (again and not (d < again * 0.7 and again - d >= 40)):
+        return again is not None
+    d_old = again
     lk = fo_locks.setdefault(n, threading.Lock())
     if not lk.acquire(blocking=False):                  # идёт аварийный подбор: не мешаем
         return True
@@ -426,6 +481,8 @@ def retest(n):
             if old:
                 select(n, old)
             return False
+        if d_old is None:
+            drop(n)
         slow[n] = d / per > PING_HIGH
         log.info("[%s] быстрее сервер «%s»: %d мс вместо %s", n, names.get(tag), d, f"{d_old} мс" if d_old else "нет ответа")
         return True
@@ -449,9 +506,15 @@ def ranker():
 
 
 # ───────────────────── подписки, профили, запросы доступа ─────────────────────
+def pool():
+    """Общий набор серверов всех подписок, одинаковые схлопываются."""
+    return list({json.dumps(o, sort_keys=True): (o, nm)
+                 for s in sorted(cfg["subs"]) for o, nm in subnodes.get(s, [])}.values())
+
+
 def assign(n):
-    """Профилю достаются серверы его подписки."""
-    nodes[n] = list(subnodes.get(cfg["profiles"][n].get("sub"), []))
+    """Каждому профилю достаются серверы всех подписок."""
+    nodes[n] = pool()
 
 
 def info(n):
@@ -462,7 +525,7 @@ def info(n):
 
 
 def set_sub(name, data):
-    """Создаёт или обновляет подписку (url, hwid, device), сразу загружает серверы и раздаёт их профилям этой подписки.
+    """Создаёт или обновляет подписку (url, hwid, device), сразу загружает серверы и раздаёт их всем профилям.
     data.refresh: только перезагрузить. -> {name, servers, profiles}."""
     if not NAME_RE.fullmatch(name):
         raise ApiError(400, "имя подписки: a-z, 0-9, _ и -, до 32 символов")
@@ -481,16 +544,15 @@ def set_sub(name, data):
             raise ApiError(502, "подписка не загрузилась: " + clean_err(e, new["url"])[:300])
         if not got:
             raise ApiError(502, "в подписке нет поддерживаемых серверов")
-        DATA.mkdir(exist_ok=True)
-        (DATA / f"nodes-{name}.json").write_text(json.dumps(got, ensure_ascii=False), encoding="utf-8")
+        write_atomic(DATA / f"nodes-{name}.json", json.dumps(got, ensure_ascii=False))
         changed = json.dumps(got, sort_keys=True) != json.dumps(subnodes.get(name), sort_keys=True)
     else:
         got, changed = subnodes[name], False
     with lock:
         cfg["subs"][name], subnodes[name] = new, got
-        use = sorted(n for n, p in cfg["profiles"].items() if p.get("sub") == name)
+        use = sorted(cfg["profiles"])
         for n in use:
-            nodes[n] = list(got)
+            assign(n)
         save()
         if use and changed:
             try:
@@ -504,12 +566,18 @@ def delete_sub(name):
     with lock:
         if name not in cfg["subs"]:
             raise ApiError(404, "нет такой подписки")
-        use = sorted(n for n, p in cfg["profiles"].items() if p.get("sub") == name)
-        if use:
-            raise ApiError(409, "подписка используется профилями: " + ", ".join(use))
+        if len(cfg["subs"]) == 1 and cfg["profiles"]:
+            raise ApiError(409, "это последняя подписка, а профили ещё есть")
         cfg["subs"].pop(name)
         subnodes.pop(name, None)
+        for n in cfg["profiles"]:
+            assign(n)
         save()
+        try:
+            if apply():
+                recheck()
+        except RuntimeError as e:
+            raise ApiError(500, str(e))
     try:
         (DATA / f"nodes-{name}.json").unlink()
     except OSError:
@@ -519,7 +587,7 @@ def delete_sub(name):
 def list_subs():
     """Подписки без ссылок: серверы, есть ли HWID, какие профили используют."""
     return {n: {"servers": len(subnodes.get(n, [])), "hwid": bool(sub_auth(s)[0]),
-                "profiles": sorted(k for k, p in cfg["profiles"].items() if p.get("sub") == n)}
+                "profiles": sorted(cfg["profiles"])}
             for n, s in cfg["subs"].items()}
 
 
@@ -598,15 +666,15 @@ def register(name, body, approved=False):
         if sub and (approved or body.get("url")):
             raise ApiError(404, f"нет подписки «{sub}», список: GET /subs")
         sub = None                                      # подписки нет или не указана: единственная берётся сама, иначе выберет админ
-    if not sub and cfg["subs"] and (len(cfg["subs"]) == 1 or AUTO_APPROVE):
-        sub = sorted(cfg["subs"])[0]                    # единственная подписка; при автодоступе и нескольких — первая по имени
+    if not sub and cfg["subs"] and (len(cfg["subs"]) == 1 or AUTO_APPROVE or name in cfg["profiles"]):
+        sub = sorted(cfg["subs"])[0]                    # единственная подписка; иначе первая по имени (серверы всё равно общие)
     if not sub:
         if approved or AUTO_APPROVE:
             raise ApiError(400, "нужна подписка (sub), список: GET /subs")
         return request_access(name, None, body)
-    if (name not in cfg["profiles"] or sub != old.get("sub")) and not (approved or AUTO_APPROVE or body.get("url")):
+    if name not in cfg["profiles"] and not (approved or AUTO_APPROVE or body.get("url")):
         return request_access(name, sub, body)
-    if not subnodes.get(sub):
+    if not pool():
         set_sub(sub, {"refresh": True})
     new["sub"] = sub
     with lock:
@@ -636,33 +704,61 @@ def unregister(name):
         apply()
 
 
+def same_servers(a, b):
+    """Тот же набор серверов (порядок и названия не в счёт): тогда sing-box не перезапускаем."""
+    key = lambda items: {json.dumps(o, sort_keys=True) for o, _ in items or []}
+    return key(a) == key(b)
+
+
 def refresh_all():
     changed = False
     for s in list(cfg["subs"]):
         got = load_sub(s)
-        if got and json.dumps(got, sort_keys=True) != json.dumps(subnodes.get(s), sort_keys=True):
+        if got and not same_servers(got, subnodes.get(s)):
             subnodes[s], changed = got, True
-            for n, p in cfg["profiles"].items():
-                if p.get("sub") == s:
-                    nodes[n] = list(got)
     if changed:
-        apply()
+        for n in list(cfg["profiles"]):
+            assign(n)
+        if apply():
+            recheck()
 
 
 def maintenance():
-    """Каждые 30 с: поднять sing-box, если упал; каждые 2 мин проверить профили (keepalive); раз в 6 ч обновить подписки."""
+    """Каждые 15 с: следить за сетью, поднять упавший или зависший sing-box; раз в минуту проверить профили (keepalive);
+    раз в 8 ч обновить подписки."""
     t_check = t_sub = time.time()
+    net, hung = True, 0
     while True:
-        time.sleep(30)
+        time.sleep(15)
         try:
-            if cfg["profiles"] and not alive():
-                apply()
-            if time.time() - t_check > 120:
+            up = online()
+            if up != net:
+                net = up
+                if up:
+                    log.info("сеть вернулась, проверяю профили")
+                    drop()
+                    recheck()
+                    t_check = time.time()
+                else:
+                    log.warning("на устройстве нет сети, жду")
+            if alive():
+                try:
+                    hung = 0 if call("GET", "/version", timeout=5).ok else hung + 1
+                except requests.RequestException:
+                    hung += 1
+                if hung >= 3:
+                    log.error("sing-box не отвечает, перезапускаю")
+                    with lock:
+                        stop()
+                    hung = 0
+            if cfg["profiles"] and not alive() and apply():
+                recheck()
+            if up and time.time() - t_check > 60:
                 t_check = time.time()
                 for n in list(ptags):
                     if cfg["profiles"].get(n, {}).get("keepalive", True):
                         monitor.record(n, failover(n))
-            if time.time() - t_sub > 6 * 3600:
+            if up and time.time() - t_sub > 8 * 3600:
                 t_sub = time.time()
                 refresh_all()
         except Exception:  # noqa: BLE001
@@ -835,8 +931,7 @@ def boot():
         apply()
     except Exception:  # noqa: BLE001
         log.exception("sing-box не поднялся")
-    for n in list(ptags):
-        threading.Thread(target=failover, args=(n, True), daemon=True).start()
+    recheck()
     for n, r in list(cfg["requests"].items()):           # запросы, дожидавшиеся админа, при автодоступе выдаются сразу
         if AUTO_APPROVE and r.get("state", "pending") == "pending":
             try:

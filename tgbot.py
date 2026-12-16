@@ -116,7 +116,7 @@ def heal(h, via):
     def work():
         try:
             n = pick(h, via)
-            if not n:
+            if not n or not h.online():
                 return
             tags = list(h.ptags.get(n, []))
             i0 = tags.index(h.cur[n]) + 1 if h.cur.get(n) in tags else 0
@@ -266,9 +266,9 @@ class Bot:
                 + (f"\n📨 Запросов на доступ: {pend}" if pend else ""))
         on = self.conf().get("notify", True)
         return text, kb([b("🔑 Подписки", "bs"), b("🌐 Профили", "px")],
-                        [*([] if self.h.AUTO_APPROVE else [b(f"📨 Запросы{f' ({pend})' if pend else ''}", "rq")]), b("⚙️ Службы", "svs")],
+                        *([] if self.h.AUTO_APPROVE else [[b(f"📨 Запросы{f' ({pend})' if pend else ''}", "rq")]]),
+                        [b("⚙️ Службы", "svs"), b("🔀 Обновление", "gt")],
                         [b("📊 Сервер", "sys"), b("📜 Логи", "lg")],
-                        [b("🔀 Обновление (git)", "gt")],
                         [b("🩺 Проверка", "ck"), b(f"🔔 Уведомления: {'вкл' if on else 'выкл'}", "nt")])
 
     def s_subs(self):
@@ -283,7 +283,7 @@ class Bot:
         if n not in h.cfg["subs"]:
             return self.s_subs()
         s = h.cfg["subs"][n]
-        use = sorted(k for k, p in h.cfg["profiles"].items() if p.get("sub") == n)
+        use = sorted(h.cfg["profiles"])
         text = (f"<b>{e(n)}</b>\nСерверов: {len(h.subnodes.get(n, []))}\nHWID: {'свой' if s.get('hwid') else 'общий' if h.cfg.get('hwid') else 'нет'}\n"
                 f"Профили: {e(', '.join(use) or '—')}")
         return text, kb([b("🔄 Обновить", f"br:{n}"), b("🗑 Удалить", f"bd:{n}")], [b("« Назад", "bs")])
@@ -304,7 +304,7 @@ class Bot:
         h = self.h
         rows = [b(f"{'✅' if h.info(n)['active'] and h.info(n)['server'] else '⚠️'} {n}", f"p:{n}")
                 for n in sorted(h.cfg["profiles"])]
-        return "<b>Профили</b>\nУ каждой программы свой порт и свои серверы:", kb(
+        return "<b>Профили</b>\nУ каждой программы свой порт, серверы общие:", kb(
             *grid(rows), [b("➕ Добавить профиль", "add"), b("🔄 Обновить подписки", "rf")], [b("« Назад", "m")])
 
     def s_profile(self, n):
@@ -312,7 +312,7 @@ class Bot:
         if n not in h.cfg["profiles"]:
             return self.s_proxy()
         i = h.info(n)
-        text = (f"<b>{e(n)}</b>\nПодписка: {e(i['sub'] or '—')}\nПорт: {i['port']}\nСервер: {e(i['server'] or '—')}\n"
+        text = (f"<b>{e(n)}</b>\nПодписки: все ({len(h.cfg['subs'])})\nПорт: {i['port']}\nСервер: {e(i['server'] or '—')}\n"
                 f"Всего серверов: {i['servers']}\nПроверка: {e(', '.join(h.checks(n)))}")
         return text, kb([b("🔁 Сменить сервер", f"fo:{n}"), b("📋 Серверы", f"nd:{n}:0")],
                         [b("🗑 Удалить", f"rm:{n}"), b("« Назад", "px")])
@@ -441,7 +441,7 @@ class Bot:
             self.send(chat, f"Не вышло: {e(ex)}")
             return
         ok = self.h.failover(a[0], True)
-        self.send(chat, f"{'✅' if ok else '⚠️'} {e(a[0])}: подписка {e(r['sub'])}, серверов {r['servers']}, порт {r['port']}, "
+        self.send(chat, f"{'✅' if ok else '⚠️'} {e(a[0])}: серверов {r['servers']}, порт {r['port']}, "
                         f"сервер {e(self.h.info(a[0])['server'] or 'не найден')}", self.s_profile(a[0])[1])
 
     def do_sub_add(self, chat, a, msg=None):
