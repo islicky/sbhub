@@ -42,6 +42,13 @@ def action(name, act):
     """start/stop/restart службы из списка supervisor. -> (успех, вывод)."""
     if act not in ACTIONS or name not in [s[0] for s in services()]:
         return False, "нет такой службы или действия"
+    import gitops                                       # здесь, а не вверху: gitops сам импортирует sysctl
+    if act == "restart" and name in gitops.self_services():
+        # Перезапуск самого себя: обычный дочерний supervisorctl гибнет на stop и до start не доходит.
+        # Отдельная сессия и вывод в никуда позволяют ему пережить нас и запустить службу заново.
+        subprocess.Popen([SUP, act, name], start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True, "перезапуск запущен"
     rc, out = _run([SUP, act, name], 90)
     _svc[0] = 0.0                                       # состояние изменилось: кэш недействителен
     if rc == 0:
