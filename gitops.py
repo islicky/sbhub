@@ -133,8 +133,16 @@ def repos(force=False):
             r = root_of(d)
             if r:
                 by.setdefault(r, set()).add(name)
+    same = {}                                   # одна папка бывает видна под двумя путями (/sdcard и /root/sdcard)
+    for p, s in by.items():
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        path, names = same.get((st.st_dev, st.st_ino), (p, set()))
+        same[st.st_dev, st.st_ino] = (min(path, p, key=len), names | s)
     rows = [{"id": hashlib.sha1(p.encode()).hexdigest()[:8], "path": p, "name": os.path.basename(p) or p,
-             "services": sorted(s)} for p, s in sorted(by.items())]
+             "services": sorted(s)} for p, s in sorted(same.values())]
     _cache[0], _cache[1] = time.time(), rows
     return list(rows)
 

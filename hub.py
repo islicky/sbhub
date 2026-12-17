@@ -37,6 +37,7 @@ import sys
 import tarfile
 import threading
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from logging.handlers import RotatingFileHandler
@@ -52,6 +53,7 @@ envfile.load()                  # переменные из .env должны б
 import monitor  # noqa: E402
 import subparse  # noqa: E402
 import tgbot  # noqa: E402
+import xray  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
@@ -254,14 +256,14 @@ def start():
 def build():
     """Пишет конфиг sing-box по всем профилям и проверяет его самим sing-box; отвергнутые серверы выбрасываются.
     -> подпись набора серверов или None, если серверов нет."""
-    flat = [[n, o, nm] for n in sorted(cfg["profiles"]) for o, nm in nodes.get(n, [])]
+    flat = [[n, o, nm] for n in sorted(cfg["profiles"]) for o, nm in nodes.get(n, []) if xray.usable(o)]
     for _ in range(80):
         if not flat:
             return None
         per, outs, k, nm_ = {}, [], {}, {}
         for i, (n, o, nm) in enumerate(flat):
             tag = f"{n}-{i:03d}"
-            outs.append({**o, "tag": tag})
+            outs.append({**xray.local(o), "tag": tag})
             per.setdefault(n, []).append(tag)
             k[tag], nm_[tag] = json.dumps(o, sort_keys=True), nm
         default = {n: next((t for t in tg if k[t] == cfg["profiles"][n].get("last")), tg[0]) for n, tg in per.items()}
@@ -286,6 +288,7 @@ def build():
             names.update(nm_)
             cur.clear()
             cur.update(default)
+            xray.run([o for _, o, _ in flat])
             return hashlib.sha1(json.dumps([inb, outs, route], sort_keys=True).encode()).hexdigest()
         out = (r.stdout + r.stderr).strip()
         m = re.search(r"outbounds?\[(\d+)\]", out)
@@ -305,6 +308,7 @@ def apply():
         sig = build()
         if sig is None:
             stop()
+            xray.run([])
             applied[0] = ""
             return False
         if sig == applied[0] and alive():
@@ -723,11 +727,22 @@ def refresh_all():
             recheck()
 
 
+def report_outage(began):
+    """Оповещение о пропаже интернета. Пока сети нет, отправить нечем, поэтому сообщение уходит после её возврата."""
+    ended = time.time()
+    text = (f"📡 На устройстве пропадал интернет: {time.strftime('%d.%m %H:%M', time.localtime(began))} – "
+            f"{time.strftime('%H:%M', time.localtime(ended))} (около {max(1, round((ended - began) / 60))} мин).")
+    for _ in range(10):                                  # VPN после возврата сети поднимается не сразу
+        if tgbot.notify(sys.modules[__name__], text):
+            return
+        time.sleep(30)
+
+
 def maintenance():
     """Каждые 15 с: следить за сетью, поднять упавший или зависший sing-box; раз в минуту проверить профили (keepalive);
     раз в 8 ч обновить подписки."""
     t_check = t_sub = time.time()
-    net, hung = True, 0
+    net, hung, lost = True, 0, 0.0
     while True:
         time.sleep(15)
         try:
@@ -739,7 +754,10 @@ def maintenance():
                     drop()
                     recheck()
                     t_check = time.time()
+                    if time.time() - lost >= 60:         # секундные обрывы не считаются
+                        threading.Thread(target=report_outage, args=(lost,), daemon=True).start()
                 else:
+                    lost = time.time()
                     log.warning("на устройстве нет сети, жду")
             if alive():
                 try:
@@ -753,6 +771,8 @@ def maintenance():
                     hung = 0
             if cfg["profiles"] and not alive() and apply():
                 recheck()
+            if xray.revive():
+                log.warning("xray перезапущен")
             if up and time.time() - t_check > 60:
                 t_check = time.time()
                 for n in list(ptags):
@@ -923,6 +943,7 @@ class H(BaseHTTPRequestHandler):
 
 # ───────────────────── запуск и утилиты ─────────────────────
 def boot():
+    xray.kill_orphans()
     for s in list(cfg["subs"]):
         subnodes[s] = load_sub(s)
     for n in list(cfg["profiles"]):
@@ -949,6 +970,7 @@ def run():
     srv = ThreadingHTTPServer(("127.0.0.1", API_PORT), H)
     srv.daemon_threads = True
     atexit.register(stop)
+    atexit.register(xray.stop)
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
     threading.Thread(target=boot, daemon=True).start()
     threading.Thread(target=maintenance, daemon=True).start()
@@ -992,6 +1014,25 @@ def install():
     print(subprocess.run([str(BIN), "version"], capture_output=True, text=True).stdout.strip())
 
 
+def install_xray():
+    """Xray нужен только для серверов с транспортом xhttp."""
+    name = {"aarch64": "arm64-v8a", "arm64": "arm64-v8a", "x86_64": "64", "amd64": "64", "armv7l": "arm32-v7a"}.get(
+        platform.machine().lower())
+    if not name:
+        sys.exit(f"Неизвестная архитектура {platform.machine()}")
+    url = f"https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-{name}.zip"
+    print("Скачиваю", url)
+    r = requests.get(url, timeout=300)          # прямая ссылка: у api.github.com есть лимит запросов
+    r.raise_for_status()
+    xray.BIN.parent.mkdir(exist_ok=True)
+    tmp = xray.BIN.with_suffix(".new")
+    with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+        tmp.write_bytes(z.read("xray"))
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, xray.BIN)
+    print(subprocess.run([str(xray.BIN), "version"], capture_output=True, text=True).stdout.strip())
+
+
 def cli_call(method, path, body=None):
     r = api.request(method, f"http://127.0.0.1:{API_PORT}{path}", json=body, timeout=240)
     print(json.dumps(r.json(), ensure_ascii=False, indent=1))
@@ -1002,6 +1043,7 @@ def main():
     ap = argparse.ArgumentParser(description="sbhub: общий демон sing-box")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("install")
+    sub.add_parser("install-xray")
     sub.add_parser("run")
     a = sub.add_parser("add")
     a.add_argument("name")
@@ -1035,6 +1077,8 @@ def main():
     args = ap.parse_args()
     if args.cmd == "install":
         install()
+    elif args.cmd == "install-xray":
+        install_xray()
     elif args.cmd == "run":
         run()
     elif args.cmd == "add":

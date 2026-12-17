@@ -86,8 +86,44 @@ def _base(u, typ):
     return {"type": typ, "server": u.hostname, "server_port": u.port}, unquote(u.fragment) or f"{u.hostname}:{u.port}"
 
 
+def _xhttp(u, proto):
+    """Сервер с транспортом xhttp: настройки в формате Xray (sing-box этот транспорт не умеет)."""
+    qs = parse_qs(u.query)
+    base, name = _base(u, proto)
+    host, port = base["server"], base["server_port"]
+    sec = _q(qs, "security", "tls" if proto == "trojan" else "none")
+    xh = {"path": _q(qs, "path") or "/", "mode": _q(qs, "mode") or "auto"}
+    if _q(qs, "host"):
+        xh["host"] = _q(qs, "host")
+    if _q(qs, "extra"):
+        xh["extra"] = json.loads(_q(qs, "extra"))
+    st = {"network": "xhttp", "security": sec, "xhttpSettings": xh}
+    sni, fp = _q(qs, "sni") or _q(qs, "peer") or _q(qs, "host") or host, _q(qs, "fp")
+    if sec == "reality":
+        st["realitySettings"] = {"serverName": sni, "fingerprint": fp or "chrome", "password": _q(qs, "pbk"),
+                                 "publicKey": _q(qs, "pbk"), "shortId": _q(qs, "sid"), "spiderX": _q(qs, "spx")}
+    elif sec == "tls":
+        tls = {"serverName": sni, "fingerprint": fp or "chrome"}
+        if _q(qs, "alpn"):
+            tls["alpn"] = [a for a in _q(qs, "alpn").split(",") if a]
+        if _on(_q(qs, "allowInsecure")) or _on(_q(qs, "insecure")):
+            tls["allowInsecure"] = True
+        st["tlsSettings"] = tls
+    if proto == "vless":
+        user = {"id": unquote(u.username or ""), "encryption": _q(qs, "encryption") or "none"}
+        if _q(qs, "flow"):
+            user["flow"] = _q(qs, "flow")
+        settings = {"vnext": [{"address": host, "port": port, "users": [user]}]}
+    else:
+        settings = {"servers": [{"address": host, "port": port, "password": unquote(u.username or "")}]}
+    return {"type": "xray", "server": host, "server_port": port,
+            "xray": {"protocol": proto, "settings": settings, "streamSettings": st}}, name
+
+
 def _vless(u):
     qs = parse_qs(u.query)
+    if _q(qs, "type") in ("xhttp", "splithttp"):
+        return _xhttp(u, "vless")
     o, name = _base(u, "vless")
     o["uuid"] = unquote(u.username or "")
     if _q(qs, "encryption") not in ("", "none"):
@@ -125,6 +161,8 @@ def _vmess(raw):
 
 def _trojan(u):
     qs = parse_qs(u.query)
+    if _q(qs, "type") in ("xhttp", "splithttp"):
+        return _xhttp(u, "trojan")
     o, name = _base(u, "trojan")
     o["password"] = unquote(u.username or "")
     tls = _tls(qs, o["server"], _q(qs, "security", "tls"))
@@ -240,6 +278,13 @@ def _xray_node(ob):
     sec = st.get("security") or "none"
     cfg = st.get("realitySettings" if sec == "reality" else "tlsSettings") or {}
     net = st.get("network") or "tcp"
+    if net in ("xhttp", "splithttp"):                  # отдаём Xray как есть, без ссылок на другие outbound'ы
+        rs = st.get("realitySettings")
+        if rs and rs.get("publicKey"):                 # новые Xray ждут имя password
+            rs.setdefault("password", rs["publicKey"])
+        return {"type": "xray", "server": host, "server_port": int(port),
+                "xray": {"protocol": proto, "settings": s,
+                         "streamSettings": {k: v for k, v in st.items() if k != "sockopt"}}}
     key = {"ws": "wsSettings", "grpc": "grpcSettings", "httpupgrade": "httpupgradeSettings",
            "h2": "httpSettings", "http": "httpSettings"}.get(net)
     ns = (st.get(key) or {}) if key else {}
@@ -323,7 +368,8 @@ def parse_subscription(text):
             nodes[json.dumps(o, sort_keys=True)] = (o, name)
         except Exception as e:  # noqa: BLE001
             skipped += 1
-            log.info("сервер пропущен (%s): %s", e, line[:60])
+            # в самой ссылке ключи доступа: в лог только название
+            log.info("сервер пропущен (%s): %s", e, unquote(line.partition("#")[2])[:60] or line.partition("://")[0])
     return list(nodes.values()), skipped
 
 
