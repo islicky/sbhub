@@ -51,6 +51,7 @@ import envfile  # noqa: E402
 
 envfile.load()                  # переменные из .env должны быть загружены до остальных модулей
 import monitor  # noqa: E402
+import selfupdate  # noqa: E402
 import subparse  # noqa: E402
 import tgbot  # noqa: E402
 import wifi  # noqa: E402
@@ -1017,6 +1018,7 @@ def run():
     threading.Thread(target=maintenance, daemon=True).start()
     threading.Thread(target=ranker, daemon=True).start()
     tgbot.start(sys.modules[__name__])
+    threading.Thread(target=selfupdate.report, args=(sys.modules[__name__],), daemon=True).start()
     if os.environ.get("SBHUB_MONITOR", "1") != "0":
         threading.Thread(target=monitor.run, args=(sys.modules[__name__],), daemon=True).start()
     log.info("sbhub: API на 127.0.0.1:%d", API_PORT)

@@ -172,7 +172,7 @@ def _askpass():
     return str(ASKPASS)
 
 
-ALLOWED = {"rev-parse", "remote", "status", "log", "fetch", "pull", "diff"}
+ALLOWED = {"rev-parse", "remote", "status", "log", "fetch", "pull", "diff", "reset"}
 
 
 def run(repo, auth, *args, timeout=180):
@@ -216,6 +216,17 @@ def pull(repo, auth=None):
     rc, out = run(repo, auth, "pull", "--ff-only")
     return rc == 0, out or "(git ничего не ответил)"
 
+
+def head(repo):
+    """Полный хеш текущего коммита или пустая строка."""
+    rc, out = run(repo, None, "rev-parse", "HEAD", timeout=20)
+    return out if rc == 0 else ""
+
+
+def rollback(repo, commit):
+    """Возврат на коммит. --keep сохраняет локальные правки, а при конфликте с ними отказывает. -> (успех, вывод)."""
+    rc, out = run(repo, None, "reset", "--keep", commit)
+    return rc == 0, out
 
 def self_services():
     """Службы supervisor, внутри которых работает сам sbhub (их перезапуск обрывает пульт, делается последним)."""

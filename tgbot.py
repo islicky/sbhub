@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 import requests
 
 import gitops
+import selfupdate
 import sysctl
 
 log = logging.getLogger("sbhub")
@@ -537,18 +538,82 @@ class Bot:
         if not r:
             self.edit(chat, mid, self.s_git())
             return
+        old = gitops.head(r["path"])
         ok, out = gitops.pull(r["path"], self.git_auth())
         self.edit(chat, mid, self.s_repo(rid))
         self.git_report(chat, rid, f"{r['name']}: git pull", ok, out)
         if not (ok and restart):
             return
         me = gitops.self_services()                     # службу с самим sbhub перезапускаем последней
-        for n in sorted(r["services"], key=lambda n: n in me):
-            if n in me:
+        others = [n for n in r["services"] if n not in me]
+        failed = self.restart_watch(chat, others)
+        if failed and old and gitops.head(r["path"]) != old:
+            self.roll_back(chat, r, old, failed, others)
+        elif failed:
+            self.send(chat, f"❌ Не работают: {e(', '.join(failed))}. Новых коммитов не было, откатывать нечего.")
+        for n in r["services"]:
+            if n in me:                                  # пульт перезапускается после всех проверок
                 self.send(chat, f"🔄 Перезапускаю {e(n)} (в ней работает пульт, он вернётся сам)")
+                if old and gitops.head(r["path"]) != old:  # пришёл новый код: под присмотром сторожа
+                    selfupdate.restart(self.h, r["path"], old, n)
+                else:
+                    sysctl.action(n, "restart")
+
+    def restart_watch(self, chat, names):
+        """Перезапускает службы и следит за ними UPDATE_WATCH секунд. -> список тех, что не встали."""
+        bad, pids = set(), {}
+        for n in names:
             res, o = sysctl.action(n, "restart")
-            if n not in me:
-                self.send(chat, f"{'✅' if res else '❌'} {e(n)}: restart\n<pre>{e(o[-500:])}</pre>")
+            self.send(chat, f"{'✅' if res else '❌'} {e(n)}: restart\n<pre>{e(o[-500:])}</pre>")
+            if not res:
+                bad.add(n)
+        if names:
+            self.send(chat, f"⏳ Слежу {sysctl.UPDATE_WATCH} с, что службы не падают")
+        end = time.time() + sysctl.UPDATE_WATCH
+        while names:
+            time.sleep(3)
+            sysctl._svc[0] = 0.0                         # нужен свежий status, не из кэша
+            rows = {x[0]: x for x in sysctl.services()}
+            for n in names:
+                _, st, rest = rows.get(n, (n, "UNKNOWN", ""))
+                m = re.search(r"pid (\d+)", rest)
+                if st in ("BACKOFF", "FATAL", "EXITED") or (m and pids.setdefault(n, m[1]) != m[1]):
+                    bad.add(n)
+            if time.time() >= end:
+                bad |= {n for n in names if rows.get(n, (n, "", ""))[1] != "RUNNING"}
+                break
+        return [n for n in names if n in bad]
+
+    def roll_back(self, chat, r, old, failed, names):
+        """Службы не встали после обновления: отправляет отчёт, возвращает прежний коммит и перезапускает."""
+        import monitor                                   # здесь: monitor сам импортирует tgbot
+        path, auth = r["path"], self.git_auth()
+        git = lambda *a: gitops.run(path, auth, *a, timeout=60)[1]
+        report = [f"Репозиторий: {path}", f"Было: {old}", f"Стало: {gitops.head(path)}",
+                  "== коммиты ==", git("log", "--oneline", f"{old}..HEAD"),
+                  "== файлы ==", git("diff", "--stat", old, "HEAD"), "== git status ==", git("status", "-sb")]
+        reasons = []
+        sysctl._svc[0] = 0.0
+        rows = {x[0]: x for x in sysctl.services()}
+        for n in failed:
+            err, out = (sysctl.service_tail(n, s, 20000) for s in ("stderr", "stdout"))
+            reason = monitor.crash_reason(err if err.strip() else out)
+            reasons.append(f"<b>{e(n)}</b>\n<pre>{e(reason[-600:])}</pre>")
+            report += [f"== {n}: {' '.join(rows.get(n, (n, 'UNKNOWN', ''))[1:])} ==", reason,
+                       "-- stderr --", err, "-- stdout --", out]
+        text = monitor.TOKEN.sub("***", gitops.scrub("\n".join(report), auth))
+        self.send(chat, "❌ После обновления не встали службы, откатываю.\n" + "\n".join(reasons)[:3500])
+        try:
+            self.api("sendDocument", http_timeout=60, files={"document": ("update-fail.txt", text.encode())}, chat_id=chat)
+        except RuntimeError as ex:                       # отчёт не ушёл: откат всё равно нужен
+            log.warning("tg: отчёт об обновлении не отправлен: %s", ex)
+        ok, out = gitops.rollback(path, old)
+        if not ok:
+            self.send(chat, f"❌ Откат не удался\n<pre>{e(out[-2000:])}</pre>")
+            return
+        self.send(chat, f"↩️ Вернул коммит <code>{old[:7]}</code>")
+        still = self.restart_watch(chat, names)
+        self.send(chat, f"❌ И после отката не работают: {e(', '.join(still))}" if still else "✅ После отката службы работают")
 
     # ───────── приём ─────────
     def admin(self, uid):

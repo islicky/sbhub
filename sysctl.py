@@ -15,6 +15,7 @@ EXPECTED = set()                 # службы, остановленные из
 QUIET = {}                       # служба -> до какого времени перезапуск считается намеренным
 HOME = os.path.dirname(os.path.abspath(__file__))              # отсюда начинает консоль
 SHELL_TIMEOUT = int(os.environ.get("SBHUB_SHELL_TIMEOUT") or 60)
+UPDATE_WATCH = int(os.environ.get("SBHUB_UPDATE_WATCH") or 30)     # сколько секунд служба должна проработать после обновления
 
 
 def _run(args, timeout=60):

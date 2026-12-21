@@ -99,6 +99,7 @@ supervisor и состояние сервера для пульта), gitops.py 
 - Новая проверка: добавить в monitor.check() запись в probs (ключ -> текст) и строку в report; текст проблемы экранировать html.escape.
 
 - Wi-Fi телефона (wifi.py, включается SBHUB_WIFI_SSH): sbhub в Debian вызывает Termux:API по SSH в Termux. При пропаже сети пишет состояние Wi-Fi в лог; если сети нет SBHUB_WIFI_AFTER с, выключает и включает Wi-Fi, повторяя с тем же периодом.
+- Откат после «Pull + перезапуск»: если служба не держится SBHUB_UPDATE_WATCH с, пульт шлёт отчёт (коммиты, файлы, логи), делает git reset --keep на прежний коммит (подкоманда reset есть в gitops.ALLOWED только для этого) и перезапускает службы. Службу с самим sbhub перезапускает и откатывает отдельный процесс watchdog.py (только стандартная библиотека, текст читается до git pull, без импортов из sbhub); отчёт об откате отправляет поднявшаяся прежняя версия (selfupdate.report).
 ## 9. Диагностика
 - Упавший xray поднимает фоновая служба (xray.revive).
 - data/hub.log (демон), data/singbox.log (sing-box), data/xray.log (xray), команда python hub.py list.
