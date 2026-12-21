@@ -74,6 +74,9 @@ RETEST = int(os.environ.get("SBHUB_RETEST") or 900)                  # пери�
 PING_HIGH = int(os.environ.get("SBHUB_PING_HIGH") or 850)            # «большой пинг»: средний отклик на проверочный адрес, мс
 RETEST_FAST = int(os.environ.get("SBHUB_RETEST_FAST") or 120)        # период поиска, пока у текущего сервера большой пинг, с (0: выключено)
 PROBES = max(1, int(os.environ.get("SBHUB_PROBES") or 4))            # проверок серверов одновременно (на весь демон)
+BAN = int(os.environ.get("SBHUB_BAN") or 3600)                       # на сколько секунд откладывается неподошедший сервису сервер
+banned = {}                                                          # профиль -> {ключ сервера: до какого времени}
+other_locks = {}
 probe_slots = threading.BoundedSemaphore(PROBES)
 rank_now = threading.Event()                                         # внеочередной поиск лучшего сервера
 slow = {}                                                            # профиль -> у текущего сервера большой пинг
@@ -412,14 +415,34 @@ def recheck():
         threading.Thread(target=failover, args=(n, True), daemon=True).start()
 
 
-def failover(n, check=True):
+def bans(n):
+    """Ключи серверов, отложенных профилем."""
+    return {k for k, t in list(banned.get(n, {}).items()) if t > time.time()}
+
+
+def other(n):
+    """Сервису не подошёл текущий сервер: откладывает его на BAN секунд и переключает на другой рабочий.
+    Если другого нет, остаётся прежний. -> True, если переключён."""
+    seen = cur.get(n)
+    with other_locks.setdefault(n, threading.Lock()):
+        if cur.get(n) != seen:                              # пока ждали, сервер уже сменили: второй не откладываем
+            return True
+        if seen not in keys:
+            return False
+        banned.setdefault(n, {})[keys[seen]] = time.time() + BAN
+        log.info("[%s] сервис просит другой сервер вместо «%s»", n, names.get(seen))
+        return bool(failover(n, False, fresh=True))
+
+
+def failover(n, check=True, fresh=False):
     """Если профиль не открывает свои проверочные адреса, перебирает его серверы по кругу (по PROBES за раз), пока не найдёт
     рабочий. check=False: подобрать без проверки текущего. -> True, если профиль работает; None, если подбор уже идёт
-    (результата нет, это не сбой; для вызывающих None так же ложно, как False)."""
+    (результата нет, это не сбой; для вызывающих None так же ложно, как False). fresh=True: ждать идущий подбор и брать
+    только неотложенные серверы, при неудаче вернуть прежний."""
     if n not in cfg["profiles"]:
         return False
     lk = fo_locks.setdefault(n, threading.Lock())
-    if not lk.acquire(blocking=False):
+    if not lk.acquire(blocking=fresh):
         return None
     try:
         tg = list(ptags.get(n, []))
@@ -432,7 +455,11 @@ def failover(n, check=True):
         log.warning("[%s] ищу рабочий сервер среди %d", n, len(tg))
         i0 = tg.index(cur[n]) + 1 if cur.get(n) in tg else 0
         best = rank.get(n, {})                              # сначала быстрые по последнему замеру, текущий в конце
-        order = sorted(tg[i0:] + tg[:i0], key=lambda t: (t == cur.get(n), best.get(keys.get(t), 10 ** 9)))
+        ban, old = bans(n), cur.get(n)                      # отложенные берутся, только если остальные не работают
+        order = sorted(tg[i0:] + tg[:i0],
+                       key=lambda t: (keys.get(t) in ban, t == old, best.get(keys.get(t), 10 ** 9)))
+        if fresh:
+            order = [t for t in order if keys.get(t) not in ban]
         started = proc
         with ThreadPoolExecutor(PROBES) as ex:
             for i in range(0, len(order), PROBES):
@@ -444,6 +471,8 @@ def failover(n, check=True):
                         drop(n)
                         rank_now.set()                  # аварийный выбор берёт первый рабочий: следом ищем самый быстрый
                         return True
+        if fresh and old:
+            select(n, old)
         if proc is not started or not online():             # перезапуск sing-box или пропала сеть: результат неверен
             return None
         log.error("[%s] ни один из %d серверов не прошёл проверку", n, len(order))
@@ -455,7 +484,8 @@ def failover(n, check=True):
 def retest(n):
     """Меряет отклик всех серверов профиля и переключается на самый быстрый, если он заметно лучше текущего (меньше на 30% и
     минимум на 40 мс) или текущий не отвечает. Работает и при исправном сервере. -> True, если профиль работает."""
-    tg = list(ptags.get(n, []))
+    ban = bans(n)
+    tg = [t for t in ptags.get(n, []) if keys.get(t) not in ban]
     if n not in cfg["profiles"] or not alive() or not tg or not online():
         return False
     with ThreadPoolExecutor(PROBES) as ex:
@@ -479,6 +509,8 @@ def retest(n):
     if not lk.acquire(blocking=False):                  # идёт аварийный подбор: не мешаем
         return True
     try:
+        if keys.get(tag) in bans(n):                    # отложили, пока шли замеры
+            return True
         if not select(n, tag):
             return False
         if not healthy(n):                              # быстрый, но рабочим не оказался: возвращаем прежний
@@ -894,6 +926,8 @@ def route(m, p, body):
             need(n)
             if p[2] == "failover" and m == "POST":
                 return 200, {"ok": bool(failover(n, body.get("check", True))), **info(n)}
+            if p[2] == "other" and m == "POST":
+                return 200, {"ok": other(n), **info(n)}
             if p[2] == "nodes" and m == "GET":
                 return 200, {"nodes": [{"tag": t, "name": names.get(t), "current": t == cur.get(n)}
                                        for t in ptags.get(n, [])]}

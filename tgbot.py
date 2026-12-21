@@ -19,7 +19,7 @@ PAGE = 8
 URL_RE = re.compile(r"https?://\S+")
 COMMANDS = [("menu", "главное меню"), ("sub", "добавить подписку: /sub ИМЯ ССЫЛКА"),
             ("add", "добавить профиль: /add ИМЯ ПОДПИСКА [ПОРТ]"), ("hwid", "общий HWID: /hwid ЗНАЧЕНИЕ"),
-            ("git", "обновление ботов из git"), ("gitauth", "логин и токен git: /gitauth ЛОГИН ТОКЕН"), ("help", "справка")]
+            ("sh", "консоль сервера: /sh КОМАНДА"), ("git", "обновление ботов из git"), ("gitauth", "логин и токен git: /gitauth ЛОГИН ТОКЕН"), ("help", "справка")]
 HELP = ("Пульт sbhub. /menu — главное меню. /sub ИМЯ ССЫЛКА [hwid=… os=… osVersion=… model=…] — добавить или обновить "
         "подписку, /add ИМЯ ПОДПИСКА [ПОРТ] — добавить профиль (сообщение со ссылкой удаляется). Подписки хранятся только "
         "здесь; программы просят доступ по имени подписки, запросы приходят сюда кнопками «Одобрить» и «Отклонить». "
@@ -269,7 +269,8 @@ class Bot:
                         *([] if self.h.AUTO_APPROVE else [[b(f"📨 Запросы{f' ({pend})' if pend else ''}", "rq")]]),
                         [b("⚙️ Службы", "svs"), b("🔀 Обновление", "gt")],
                         [b("📊 Сервер", "sys"), b("📜 Логи", "lg")],
-                        [b("🩺 Проверка", "ck"), b(f"🔔 Уведомления: {'вкл' if on else 'выкл'}", "nt")])
+                        [b("🩺 Проверка", "ck"), b(f"🔔 Уведомления: {'вкл' if on else 'выкл'}", "nt")],
+                        [b("💻 Консоль", "sh")])
 
     def s_subs(self):
         h = self.h
@@ -561,6 +562,9 @@ class Bot:
         if not self.admin(uid):
             self.send(chat, f"Нет доступа. Твой id: <code>{uid}</code>\nДобавить: <code>python hub.py tg --admin {uid}</code>")
             return
+        if self.wait.get(uid) == "sh" and (not text.startswith("/") or "/" in text.split()[0][1:]):   # /usr/bin/… тоже команда
+            self.console(chat, uid, msg, text)
+            return
         if text.startswith("/"):
             cmd, *a = text.split()
             cmd = cmd.split("@")[0][1:].lower()
@@ -570,6 +574,12 @@ class Bot:
                 self.send(chat, t, m)
             elif cmd == "help":
                 self.send(chat, HELP)
+            elif cmd == "sh":
+                if a:
+                    self.console(chat, uid, msg, text.split(None, 1)[1])
+                else:
+                    self.wait[uid] = "sh"
+                    self.send(chat, *self.s_console())
             elif cmd == "git":
                 t, m = self.s_git()
                 self.send(chat, t, m)
@@ -583,6 +593,39 @@ class Bot:
             if want in ("add", "sub", "hwid", "gitauth"):
                 fn = {"add": self.do_add, "sub": self.do_sub_add, "hwid": self.do_hwid, "gitauth": self.do_git_auth}[want]
                 threading.Thread(target=self.safe, args=(fn, chat, text.split()), kwargs={"msg": msg}, daemon=True).start()
+
+    busy, cwd = False, None                              # консоль: идёт ли команда и текущая папка
+
+    def s_console(self):
+        return (f"<b>Консоль</b>\n<code>{e(self.cwd or sysctl.HOME)}</code>\nПришли команду. Таймаут {sysctl.SHELL_TIMEOUT} с, "
+                "интерактивные программы (nano, top) не работают.", kb([b("✖️ Выйти из консоли", "shx")]))
+
+    def console(self, chat, uid, msg, cmd):
+        """Команда на сервере. Сюда попадает только админ из личного чата (проверено в on_message)."""
+        if time.time() - msg.get("date", 0) > 120:       # после перезапуска Telegram может прислать команду повторно
+            self.send(chat, "Старая команда пропущена, пришли ещё раз")
+        elif cmd in ("exit", "выход"):
+            self.wait.pop(uid, None)
+            self.send(chat, *self.s_main())
+        elif self.busy:
+            self.send(chat, "⏳ Ещё выполняется предыдущая команда")
+        else:
+            self.busy = True
+            log.info("tg: консоль: %s", cmd.split()[0].split("=")[0][:30])     # без аргументов: в них бывают секреты
+            threading.Thread(target=self.safe, args=(self.do_shell, chat, cmd), daemon=True).start()
+
+    def do_shell(self, chat, cmd):
+        try:
+            rc, out, self.cwd = sysctl.shell(cmd, self.cwd)
+        finally:
+            self.busy = False
+        shown = out[-3000:]
+        while len(e(shown)) > 3500:
+            shown = shown[500:]
+        head = f"<code>{e(self.cwd)}</code> · " + ("⏱ остановлено по таймауту" if rc is None else f"код {rc}")
+        self.send(chat, head + (f"\n<pre>{e(shown)}</pre>" if shown.strip() else ""))
+        if len(shown) < len(out):
+            self.api("sendDocument", http_timeout=60, files={"document": ("output.txt", out.encode())}, chat_id=chat)
 
     def safe(self, fn, chat, *a, **kw):
         try:
@@ -599,12 +642,17 @@ class Bot:
             return
         d = (cb.get("data") or "").split(":")
         k, n = d[0], d[1] if len(d) > 1 else ""
+        if k != "sh" and self.wait.get(uid) == "sh":     # нажали другую кнопку: консоль закрыта
+            self.wait.pop(uid)
         scr = self.edit
         bg = lambda fn, *a: threading.Thread(target=self.safe, args=(fn, chat, *a), daemon=True).start()
         # медленный экран (подпроцесс): сразу «⏳», готовый экран собирается в потоке
         slow = lambda fn, *a: (scr(chat, mid, ("⏳ Загружаю…", None)), bg(lambda c: self.edit(c, mid, fn(*a))))
-        if k == "m":
+        if k in ("m", "shx"):
             scr(chat, mid, self.s_main())
+        elif k == "sh":
+            self.wait[uid] = "sh"
+            scr(chat, mid, self.s_console())
         elif k == "px":
             scr(chat, mid, self.s_proxy())
         elif k == "p":

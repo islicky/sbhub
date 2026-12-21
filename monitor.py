@@ -8,6 +8,7 @@ import re
 import threading
 import time
 
+import gitops
 import sysctl
 import tgbot
 
@@ -33,6 +34,38 @@ FAILS = max(1, _int("SBHUB_PROFILE_FAILS", 3))         # плановых про
 pstate = {}                    # профиль -> результат плановой проверки (False только после FAILS неудач подряд)
 _pid, _streak, _sent, _bad, _pfail = {}, {}, {}, {}, {}
 e = html.escape
+
+
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+TOKEN = re.compile(r"\d{8,}:[\w-]{30,}")
+ERRLINE = re.compile(r"error|exception|fatal|critical|panic|killed|not found|no such|denied|cannot|can't|не найден|^  File \"", re.I)
+
+
+def crash_reason(text):
+    """Причина падения из хвоста лога: последний traceback, иначе строки с ошибками, иначе конец лога."""
+    lines = [x.rstrip() for x in ANSI.sub("", text).splitlines() if x.strip()]
+    tb = max((i for i, x in enumerate(lines) if x.startswith("Traceback (most recent")), default=None)
+    res = []
+    if tb is not None:
+        frames = []
+        for x in lines[tb + 1:]:
+            if x.startswith("  File "):
+                frames.append(x.strip())
+            elif not x.startswith(" "):                  # строка самого исключения
+                own = [f for f in frames if "-packages" not in f and "/lib/python" not in f]
+                res = (own or frames)[-1:] + [x]
+                break
+    res = res or [x for x in lines if ERRLINE.search(x)][-4:] or lines[-4:]
+    return TOKEN.sub("***", tgbot.clean(gitops.scrub("\n".join(x[:300] for x in res))))
+
+
+def why(name):
+    """Разобранная причина падения службы для оповещения (HTML) или пустая строка."""
+    text = sysctl.service_tail(name, "stderr", 8000)
+    if not text.strip():                                 # redirect_stderr=true: всё в stdout
+        text = sysctl.service_tail(name, "stdout", 8000)
+    reason = crash_reason(text)
+    return f"\n<pre>{e(reason[-600:])}</pre>" if reason else ""
 
 
 def record(n, ok):
@@ -61,7 +94,9 @@ def check(h):
         if st in BAD or (st == "STOPPED" and n not in sysctl.EXPECTED):
             probs[f"svc:{n}"] = f"Служба {e(n)}: {e(st)} {e(rest)}".strip()
         if pid and _pid.get(n) and _pid[n] != pid and st == "RUNNING" and time.time() > sysctl.QUIET.get(n, 0):
-            events.append(f"🔄 Служба {e(n)} перезапустилась (pid {_pid[n]} → {pid}), вероятно упала")
+            if time.time() - _sent.get(f"re:{n}", 0) > COOLDOWN:      # падающая по кругу служба не заваливает чат
+                _sent[f"re:{n}"] = time.time()
+                events.append(f"🔄 Служба {e(n)} перезапустилась (pid {_pid[n]} → {pid}), вероятно упала{why(n)}")
         if pid:
             _pid[n] = pid
         report.append(f"{'✅' if st == 'RUNNING' else '⚠️'} {n}: {st}")
@@ -110,14 +145,20 @@ def tick(h):
             _streak.pop(k, None)
             continue
         if k not in _bad or now - _sent.get(k, 0) > COOLDOWN:
-            msgs.append(f"⚠️ {text}")
+            msgs.append(f"⚠️ {text}" + (why(k[4:]) if k.startswith("svc:") and "STOPPED" not in text else ""))
             _sent[k] = now
         _bad[k] = text
     for k in [k for k in _bad if k not in probs]:
         msgs.append(f"✅ Восстановилось: {_bad.pop(k)}")
     msgs += events
-    if msgs:
-        tgbot.notify(h, "\n".join(msgs))
+    part = ""
+    for m in msgs:                                       # длинное режем по сообщениям, чтобы не порвать разметку
+        if part and len(part) + len(m) > 3800:
+            tgbot.notify(h, part)
+            part = ""
+        part = f"{part}\n{m}" if part else m
+    if part:
+        tgbot.notify(h, part)
 
 
 def run(h):

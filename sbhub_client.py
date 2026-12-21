@@ -8,6 +8,7 @@
     requests.get(url, proxies=hub.proxies())          # socks5h://127.0.0.1:<свой порт>
     AiohttpSession(proxy=hub.aiohttp_proxy())         # для aiogram (нужен aiohttp-socks)
     hub.nudge("таймаут")               # сеть подвела: демон в фоне проверит профиль и сменит сервер
+    hub.other()                        # сервис не пускает с этого сервера (403, капча, регион): дать другой
 
 Если демон не запущен, proxies() и aiohttp_proxy() возвращают None (бот ходит напрямую) и раз в минуту пробуют снова."""
 import json
@@ -51,7 +52,7 @@ class Hub:
         self.name, self.port, self.error, self.pending = name, port, "", False
         self._body = {k: v for k, v in (("sub", sub), ("url", url), ("check", check), ("port", port), ("hwid", hwid),
                                         ("device", device), ("keepalive", keepalive)) if v is not None}
-        self._ok, self._try, self._nudge = False, 0.0, 0.0
+        self._ok, self._try, self._nudge, self._other = False, 0.0, 0.0, 0.0
 
     def ensure(self, wait=True):
         """Регистрирует профиль в демоне. wait: ждать, пока найден рабочий сервер (до 4 минут). -> True, если демон ответил."""
@@ -100,6 +101,19 @@ class Hub:
             return
         self._nudge = time.time()
         threading.Thread(target=self.failover, daemon=True).start()
+
+    def other(self):
+        """Синхронно: сменить сервер на другой, даже если текущий проходит проверки (не чаще раза в 30 с).
+        -> True, если сменён: запрос можно повторить."""
+        if not self._ok or time.time() - self._other < 30:
+            return False
+        self._other = time.time()
+        try:
+            return bool(_req("POST", f"/profiles/{self.name}/other", {}, timeout=240).get("ok"))
+        except (OSError, RuntimeError) as e:
+            if isinstance(e, OSError) or "нет такого профиля" in str(e):
+                self._ok, self._try = False, 0.0
+            return False
 
     def nodes(self):
         return _req("GET", f"/profiles/{self.name}/nodes").get("nodes", [])

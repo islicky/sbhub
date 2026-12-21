@@ -1,19 +1,25 @@
 """Системные функции пульта sbhub: службы supervisor, состояние сервера, хвосты логов. Только чтение /proc, supervisorctl и ps
 со списком аргументов (без оболочки); управлять можно только службами из «supervisorctl status» и только start/stop/restart."""
+import ast
 import os
+import shlex
 import shutil
+import signal
 import subprocess
+import tempfile
 import time
 
 ACTIONS = ("start", "stop", "restart")
 SUP = os.environ.get("SBHUB_SUPERVISORCTL") or "supervisorctl"
 EXPECTED = set()                 # службы, остановленные из пульта намеренно (автопроверка о них молчит)
 QUIET = {}                       # служба -> до какого времени перезапуск считается намеренным
+HOME = os.path.dirname(os.path.abspath(__file__))              # отсюда начинает консоль
+SHELL_TIMEOUT = int(os.environ.get("SBHUB_SHELL_TIMEOUT") or 60)
 
 
 def _run(args, timeout=60):
     try:
-        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=timeout)
     except FileNotFoundError:
         return 127, f"{args[0]} не найден"
     except subprocess.TimeoutExpired:
@@ -60,7 +66,34 @@ def action(name, act):
 def service_tail(name, stream="stdout", size=3500):
     if name not in [s[0] for s in services()]:
         return "нет такой службы"
-    return _run([SUP, "tail", f"-{size}", name, stream], 20)[1]
+    out = _run([SUP, "tail", f"-{size}", name, stream], 20)[1]
+    if out.startswith("Undecodable: b"):        # хвост отрезан посреди буквы: supervisorctl печатает байты
+        try:
+            out = ast.literal_eval(out[len("Undecodable: "):]).decode("utf-8", "replace")
+        except (ValueError, SyntaxError, AttributeError):
+            pass
+    return out
+
+
+def shell(cmd, cwd=None):
+    """Команда из консоли пульта. -> (код возврата или None при таймауте, вывод, новая текущая папка)."""
+    cwd = cwd if cwd and os.path.isdir(cwd) else HOME
+    with tempfile.TemporaryFile() as out, tempfile.NamedTemporaryFile() as pwd:
+        script = f"trap 'pwd > {shlex.quote(pwd.name)}' EXIT\n{cmd}"
+        # своя сессия и вывод в файл: по таймауту гасится вся группа, а restart самого sbhub не обрывается
+        p = subprocess.Popen([shutil.which("bash") or "sh", "-c", script], cwd=cwd, stdin=subprocess.DEVNULL,
+                             stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            rc = p.wait(SHELL_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+            rc = None
+        out.seek(max(0, out.seek(0, 2) - 1_000_000))
+        text = out.read().decode("utf-8", "replace")
+        with open(pwd.name, errors="replace") as f:
+            cwd = f.read().strip() or cwd
+    return rc, text, cwd
 
 
 def file_tail(path, size=3500):
