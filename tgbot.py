@@ -18,9 +18,7 @@ import sysctl
 log = logging.getLogger("sbhub")
 PAGE = 8
 URL_RE = re.compile(r"https?://\S+")
-COMMANDS = [("menu", "главное меню"), ("sub", "добавить подписку: /sub ИМЯ ССЫЛКА"),
-            ("add", "добавить профиль: /add ИМЯ ПОДПИСКА [ПОРТ]"), ("hwid", "общий HWID: /hwid ЗНАЧЕНИЕ"),
-            ("sh", "консоль сервера: /sh КОМАНДА"), ("git", "обновление ботов из git"), ("gitauth", "логин и токен git: /gitauth ЛОГИН ТОКЕН"), ("help", "справка")]
+COMMANDS = [("menu", "главное меню"), ("sh", "консоль: /sh КОМАНДА"), ("git", "обновление из git"), ("help", "справка")]
 HELP = ("Пульт sbhub. /menu — главное меню. /sub ИМЯ ССЫЛКА [hwid=… os=… osVersion=… model=…] — добавить или обновить "
         "подписку, /add ИМЯ ПОДПИСКА [ПОРТ] — добавить профиль (сообщение со ссылкой удаляется). Подписки хранятся только "
         "здесь; программы просят доступ по имени подписки, запросы приходят сюда кнопками «Одобрить» и «Отклонить». "
@@ -215,6 +213,29 @@ def grid(buttons, per=2):
     return [buttons[i:i + per] for i in range(0, len(buttons), per)]
 
 
+def ok_icon(h, n):
+    i = h.info(n)
+    return "✅" if i["active"] and i["server"] else "⚠️"
+
+
+def parse_device(text):
+    """os=… osVersion=… model=… -> заголовки устройства."""
+    keys = (("os", "x-device-os"), ("osVersion", "x-ver-os"), ("model", "x-device-model"))
+    found = ((key, re.search(rf"\b{k}=([^,\s]+)", text)) for k, key in keys)
+    return {key: m[1] for key, m in found if m}
+
+
+ACT_RU = {"start": "Запустить", "stop": "Остановить", "restart": "Перезапустить"}
+# кнопка -> (что ждём, куда ведёт «Отмена», подсказка)
+PROMPTS = {
+    "add": ("add", "px", "<code>ИМЯ ПОДПИСКА [ПОРТ]</code>\n(имена подписок: «Подписки» в меню)"),
+    "bn": ("sub", "bs", "<code>ИМЯ ССЫЛКА [hwid=… os=… osVersion=… model=…]</code>\nСообщение со ссылкой будет удалено."),
+    "hw": ("hwid", "bs", "<code>ЗНАЧЕНИЕ [os=… osVersion=… model=…]</code>\nОбщий для всех подписок, «-» сбрасывает. "
+                         "Сообщение будет удалено."),
+    "gk": ("gitauth", "gt", "<code>ЛОГИН ТОКЕН</code>, «-» стирает сохранённые.\nСообщение с токеном будет удалено."),
+}
+
+
 def req_rows(h, n, sub):
     """Кнопки решения по запросу. Подписка не указана: одобрение отдельной кнопкой на каждую подписку (номер в списке)."""
     if sub:
@@ -260,25 +281,26 @@ class Bot:
     # ───────── экраны: -> (текст HTML, клавиатура) ─────────
     def s_main(self):
         h = self.h
-        bad = [n for n in h.cfg["profiles"] if not (h.info(n)["active"] and h.info(n)["server"])]
+        profiles = sorted(h.cfg["profiles"])
+        bad = [n for n in profiles if ok_icon(h, n) != "✅"]
         pend = sum(1 for r in h.cfg["requests"].values() if r.get("state", "pending") == "pending")
-        text = (f"<b>Пульт sbhub</b>\nsing-box: {'работает' if h.alive() else 'остановлен'}, подписок: {len(h.cfg['subs'])}, "
-                f"профилей: {len(h.cfg['profiles'])}" + (f", без сервера: {len(bad)}" if bad else "")
-                + (f"\n📨 Запросов на доступ: {pend}" if pend else ""))
+        text = (f"<b>Пульт sbhub</b>\n{'🟢' if h.alive() else '🔴'} sing-box {'работает' if h.alive() else 'остановлен'}\n"
+                f"Профили: {len(profiles) - len(bad)} из {len(profiles)} с сервером, подписок: {len(h.cfg['subs'])}"
+                + (f"\n⚠️ Без сервера: {e(', '.join(bad))}" if bad else ""))
         on = self.conf().get("notify", True)
-        return text, kb([b("🔑 Подписки", "bs"), b("🌐 Профили", "px")],
-                        *([] if self.h.AUTO_APPROVE else [[b(f"📨 Запросы{f' ({pend})' if pend else ''}", "rq")]]),
+        return text, kb([b("🌐 Профили", "px"), b("🔑 Подписки", "bs")],
+                        [b(f"📨 Запросы ({pend})", "rq")] if pend else [],
                         [b("⚙️ Службы", "svs"), b("🔀 Обновление", "gt")],
-                        [b("📊 Сервер", "sys"), b("📜 Логи", "lg")],
-                        [b("🩺 Проверка", "ck"), b(f"🔔 Уведомления: {'вкл' if on else 'выкл'}", "nt")],
-                        [b("💻 Консоль", "sh")])
+                        [b("📊 Состояние", "ck"), b("💻 Консоль", "sh")],
+                        [b(f"🔔 Уведомления: {'вкл' if on else 'выкл'}", "nt")])
 
     def s_subs(self):
         h = self.h
         rows = [b(f"🔑 {n} ({len(h.subnodes.get(n, []))})", f"b:{n}") for n in sorted(h.cfg["subs"])]
         return (f"<b>Подписки</b>\nСсылки и HWID хранятся только здесь, программы просят доступ сами. "
                 f"Общий HWID: {'задан' if h.cfg.get('hwid') else 'нет'}",
-                kb(*grid(rows), [b("➕ Добавить подписку", "bn"), b("🆔 Общий HWID", "hw")], [b("« Назад", "m")]))
+                kb(*grid(rows), [b("➕ Добавить", "bn"), b("🔄 Обновить все", "rf")], [b("🆔 Общий HWID", "hw")],
+                   [b("« Назад", "m")]))
 
     def s_sub(self, n):
         h = self.h
@@ -304,18 +326,18 @@ class Bot:
 
     def s_proxy(self):
         h = self.h
-        rows = [b(f"{'✅' if h.info(n)['active'] and h.info(n)['server'] else '⚠️'} {n}", f"p:{n}")
-                for n in sorted(h.cfg["profiles"])]
-        return "<b>Профили</b>\nУ каждой программы свой порт, серверы общие:", kb(
-            *grid(rows), [b("➕ Добавить профиль", "add"), b("🔄 Обновить подписки", "rf")], [b("« Назад", "m")])
+        rows = [b(f"{ok_icon(h, n)} {n}", f"p:{n}") for n in sorted(h.cfg["profiles"])]
+        return "<b>Профили</b>\nУ каждой программы свой порт, серверы общие.", kb(
+            *grid(rows), [b("➕ Добавить профиль", "add")], [b("« Назад", "m")])
 
     def s_profile(self, n):
         h = self.h
         if n not in h.cfg["profiles"]:
             return self.s_proxy()
         i = h.info(n)
-        text = (f"<b>{e(n)}</b>\nПодписки: все ({len(h.cfg['subs'])})\nПорт: {i['port']}\nСервер: {e(i['server'] or '—')}\n"
-                f"Всего серверов: {i['servers']}\nПроверка: {e(', '.join(h.checks(n)))}")
+        ms = h.rank.get(n, {}).get(h.keys.get(h.cur.get(n)))
+        text = (f"{ok_icon(h, n)} <b>{e(n)}</b>\nСервер: {e(i['server'] or '—')}" + (f" · {ms} мс" if ms else "")
+                + f"\nПорт: {i['port']}, серверов: {i['servers']}\nПроверка: {e(', '.join(h.checks(n)))}")
         return text, kb([b("🔁 Сменить сервер", f"fo:{n}"), b("📋 Серверы", f"nd:{n}:0")],
                         [b("🗑 Удалить", f"rm:{n}"), b("« Назад", "px")])
 
@@ -326,9 +348,11 @@ class Bot:
             return self.s_profile(n)
         pages = (len(tags) + PAGE - 1) // PAGE
         page = max(0, min(page, pages - 1))
-        part = tags[page * PAGE:(page + 1) * PAGE]
-        rows = [[b(f"{'▶ ' if t == h.cur.get(n) else ''}{h.names.get(t)}"[:40], f"sv:{n}:{page * PAGE + i}")]
-                for i, t in enumerate(part)]
+        ms = {t: h.rank.get(n, {}).get(h.keys.get(t)) for t in tags}
+        order = sorted(range(len(tags)), key=lambda i: ms[tags[i]] or 10 ** 9)         # быстрые сверху
+        rows = [[b(f"{'▶ ' if tags[i] == h.cur.get(n) else ''}{f'{ms[tags[i]]} мс · ' if ms[tags[i]] else ''}"
+                   f"{h.names.get(tags[i])}"[:40], f"sv:{n}:{i}:{page}")]
+                for i in order[page * PAGE:(page + 1) * PAGE]]
         nav = ([b("‹", f"nd:{n}:{page - 1}")] if page else []) + [b(f"{page + 1}/{pages}", "nop")] + \
               ([b("›", f"nd:{n}:{page + 1}")] if page < pages - 1 else [])
         return f"<b>{e(n)}</b>: выбери сервер", kb(*rows, nav, [b("« Назад", f"p:{n}")])
@@ -348,20 +372,15 @@ class Bot:
         run = row[1] == "RUNNING"
         return f"<b>{e(n)}</b>\n{e(row[1])} {e(row[2])}", kb(
             [b("🔄 Перезапустить", f"sa:{n}:restart"), b("⏹ Стоп" if run else "▶️ Старт", f"sa:{n}:{'stop' if run else 'start'}")],
-            [b("📜 Лог", f"l:s:{n}:stdout"), b("📜 stderr", f"l:s:{n}:stderr")], [b("« Назад", "svs")])
+            [b("📜 Лог", f"l:s:{n}:stdout"), b("« Назад", "svs")])
 
-    def s_sys(self):
-        return f"<b>Сервер</b>\n<pre>{e(sysctl.info())}</pre>", kb([b("🔄 Обновить", "sys"), b("« Назад", "m")])
-
-    def s_check(self):
+    def s_state(self):
+        """Проверка, сервер и логи на одном экране."""
         import monitor                                  # monitor сам импортирует tgbot
         probs, _, report = monitor.check(self.h)
         head = "⚠️ Есть проблемы" if probs else "✅ Всё в порядке"
-        return f"<b>Проверка</b>\n{head}\n\n{e(chr(10).join(report))}", kb([b("🔄 Повторить", "ck"), b("« Назад", "m")])
-
-    def s_logs(self):
-        return "<b>Логи</b>\nsbhub и sing-box; логи служб — в карточке службы.", kb(
-            [b("sbhub", "l:hub"), b("sing-box", "l:sb")], [b("« Назад", "m")])
+        return (f"<b>Состояние</b>\n{head}\n\n{e(chr(10).join(report))}\n<pre>{e(sysctl.info())}</pre>",
+                kb([b("📜 Лог sbhub", "l:hub"), b("📜 Лог sing-box", "l:sb")], [b("🔄 Обновить", "ck"), b("« Назад", "m")]))
 
     def log_text(self, src):
         h = self.h
@@ -374,26 +393,31 @@ class Bot:
 
     def s_log(self, src):
         title, text, _ = self.log_text(src)
-        back = "lg" if src in ("hub", "sb") else f"s:{src.split(':')[1]}"
-        return f"<b>{e(title)}</b>\n<pre>{e(text[-3000:] or '(пусто)')}</pre>", kb(
-            [b("🔄 Обновить", f"l:{src}"), b("📎 Файлом", f"lf:{src}")], [b("« Назад", back)])
+        rows = [b("🔄 Обновить", f"l:{src}"), b("📎 Файлом", f"lf:{src}")]
+        if src in ("hub", "sb"):
+            back, extra = "ck", []
+        else:
+            _, name, stream = src.split(":")
+            other = "stderr" if stream == "stdout" else "stdout"
+            back, extra = f"s:{name}", [b(f"↔️ {other}", f"l:s:{name}:{other}")]
+        return f"<b>{e(title)}</b>\n<pre>{e(text[-3000:] or '(пусто)')}</pre>", kb(rows, extra + [b("« Назад", back)])
 
     def git_auth(self):
         """(логин, токен) git: SBHUB_GIT_USER и SBHUB_GIT_TOKEN из .env сильнее data/hub.json (cfg["git"])."""
         c = self.h.cfg.get("git") or {}
         return (os.environ.get("SBHUB_GIT_USER") or c.get("user"), os.environ.get("SBHUB_GIT_TOKEN") or c.get("token"))
 
-    def s_git(self):
-        rows = gitops.repos(True)
+    def s_git(self, force=False):
+        rows = gitops.repos(force)
         u, t = self.git_auth()
         head = f"<b>Обновление из git</b>\nДанные входа: {'заданы (' + e(u) + ')' if u and t else 'не заданы'}"
         if not rows:
             return head + "\nРепозитории ботов не найдены: нужен запущенный supervisor и боты в папках с .git.", kb(
-                [b("🔑 Логин и токен", "gk"), b("🔄 Повторить", "gt")], [b("« Назад", "m")])
+                [b("🔑 Логин и токен", "gk"), b("🔄 Повторить", "gtf")], [b("« Назад", "m")])
         lines = [f"• <b>{e(r['name'])}</b>: {e(', '.join(r['services']))}" for r in rows]
         return head + "\n\n" + "\n".join(lines), kb(
             *grid([b(f"📁 {r['name']}"[:40], f"gr:{r['id']}") for r in rows]),
-            [b("🔑 Логин и токен", "gk"), b("🔄 Повторить", "gt")], [b("« Назад", "m")])
+            [b("🔑 Логин и токен", "gk"), b("🔄 Повторить", "gtf")], [b("« Назад", "m")])
 
     def s_repo(self, rid):
         r = gitops.find(rid)
@@ -454,10 +478,9 @@ class Bot:
         self._drop(chat, msg)
         a = [a[0].lower(), *a[1:]]
         rest = " ".join(a[2:])
-        g = lambda k: (re.search(rf"\b{k}=([^,\s]+)", rest) or [None, None])[1]
-        device = {key: g(k) for k, key in (("os", "x-device-os"), ("osVersion", "x-ver-os"), ("model", "x-device-model"))
-                  if g(k)}
-        data = {"url": a[1], **({"hwid": g("hwid")} if g("hwid") else {}), **({"device": device} if device else {})}
+        device = parse_device(rest)
+        hwid = re.search(r"\bhwid=([^,\s]+)", rest)
+        data = {"url": a[1], **({"hwid": hwid[1]} if hwid else {}), **({"device": device} if device else {})}
         self.send(chat, f"⏳ Загружаю подписку «{e(a[0])}»…")
         try:
             r = self.h.set_sub(a[0], data)
@@ -473,10 +496,7 @@ class Bot:
             return
         self._drop(chat, msg)
         val = None if "=" in a[0] else a[0]
-        rest = " ".join(a if val is None else a[1:])
-        g = lambda k: (re.search(rf"\b{k}=([^,\s]+)", rest) or [None, None])[1]
-        device = {key: g(k) for k, key in (("os", "x-device-os"), ("osVersion", "x-ver-os"), ("model", "x-device-model"))
-                  if g(k)}
+        device = parse_device(" ".join(a if val is None else a[1:]))
         self.h.hwid_set({**({"hwid": "" if val == "-" else val} if val is not None else {}),
                          **({"device": device} if device else {})})
         self.send(chat, "✅ Общий HWID обновлён, подписки перезагружаются", self.s_subs()[1])
@@ -646,18 +666,19 @@ class Bot:
                     self.wait[uid] = "sh"
                     self.send(chat, *self.s_console())
             elif cmd == "git":
-                t, m = self.s_git()
-                self.send(chat, t, m)
+                self.send(chat, *self.s_git())
             elif cmd in ("add", "sub", "hwid", "gitauth"):
-                fn = {"add": self.do_add, "sub": self.do_sub_add, "hwid": self.do_hwid, "gitauth": self.do_git_auth}[cmd]
-                threading.Thread(target=self.safe, args=(fn, chat, a), kwargs={"msg": msg}, daemon=True).start()
+                self.run_input(cmd, chat, a, msg)
             else:
                 self.send(chat, "Не знаю такой команды: /menu")
         else:
             want = self.wait.pop(uid, None)
             if want in ("add", "sub", "hwid", "gitauth"):
-                fn = {"add": self.do_add, "sub": self.do_sub_add, "hwid": self.do_hwid, "gitauth": self.do_git_auth}[want]
-                threading.Thread(target=self.safe, args=(fn, chat, text.split()), kwargs={"msg": msg}, daemon=True).start()
+                self.run_input(want, chat, text.split(), msg)
+
+    def run_input(self, kind, chat, args, msg):
+        fn = {"add": self.do_add, "sub": self.do_sub_add, "hwid": self.do_hwid, "gitauth": self.do_git_auth}[kind]
+        threading.Thread(target=self.safe, args=(fn, chat, args), kwargs={"msg": msg}, daemon=True).start()
 
     busy, cwd = False, None                              # консоль: идёт ли команда и текущая папка
 
@@ -728,29 +749,22 @@ class Bot:
             tags = self.h.ptags.get(n, [])
             if int(d[2]) < len(tags):
                 self.h.select(n, tags[int(d[2])])
-            scr(chat, mid, self.s_nodes(n, int(d[2]) // PAGE))
+            scr(chat, mid, self.s_nodes(n, int(d[3]) if len(d) > 3 else 0))
         elif k == "fo":
             scr(chat, mid, (f"⏳ Подбираю сервер для «{e(n)}»…", None))
             bg(lambda c: self.do_failover(c, mid, n))
         elif k == "rf":
             scr(chat, mid, ("⏳ Обновляю подписки…", None))
-            bg(lambda c: (self.h.refresh_all(), self.edit(c, mid, self.s_proxy())))
-        elif k == "add":
-            self.wait[uid] = "add"
-            scr(chat, mid, ("Пришли одним сообщением: <code>ИМЯ ПОДПИСКА [ПОРТ]</code>\n(имена подписок: «Подписки» в меню)",
-                            kb([b("Отмена", "px")])))
+            bg(lambda c: (self.h.refresh_all(), self.edit(c, mid, self.s_subs())))
+        elif k in PROMPTS:
+            want, back, hint = PROMPTS[k]
+            self.wait[uid] = want
+            scr(chat, mid, (f"Пришли одним сообщением: {hint}", kb([b("Отмена", back)])))
         elif k == "bs":
             scr(chat, mid, self.s_subs())
         elif k == "b":
             scr(chat, mid, self.s_sub(n))
-        elif k == "bn":
-            self.wait[uid] = "sub"
-            scr(chat, mid, ("Пришли одним сообщением: <code>ИМЯ ССЫЛКА [hwid=… os=… osVersion=… model=…]</code>\n"
-                            "Сообщение со ссылкой будет удалено.", kb([b("Отмена", "bs")])))
-        elif k == "hw":
-            self.wait[uid] = "hwid"
-            scr(chat, mid, ("Пришли одним сообщением: <code>ЗНАЧЕНИЕ [os=… osVersion=… model=…]</code>\n"
-                            "Общий для всех подписок, «-» сбрасывает. Сообщение будет удалено.", kb([b("Отмена", "bs")])))
+
         elif k == "br":
             scr(chat, mid, ("⏳ Обновляю подписку…", None))
             bg(lambda c: self.do_sub_refresh(c, mid, n))
@@ -789,25 +803,19 @@ class Bot:
         elif k == "s":
             scr(chat, mid, self.s_service(n))
         elif k == "sa":
-            scr(chat, mid, self.confirm(f"{e(d[2])} службы «{e(n)}»?", f"say:{n}:{d[2]}", f"s:{n}"))
+            scr(chat, mid, self.confirm(f"{ACT_RU.get(d[2], '?')} службу «{e(n)}»?", f"say:{n}:{d[2]}", f"s:{n}"))
         elif k == "say":
-            scr(chat, mid, (f"⏳ {e(d[2])} «{e(n)}»…", None))
+            scr(chat, mid, (f"⏳ {ACT_RU.get(d[2], '?')}: «{e(n)}»…", None))
             bg(lambda c: self.do_service(c, mid, n, d[2]))
-        elif k == "sys":
-            slow(self.s_sys)
-        elif k == "lg":
-            scr(chat, mid, self.s_logs())
+
         elif k == "l":
             src = ":".join(d[1:])
             slow(self.s_log, src) if src.startswith("s:") else scr(chat, mid, self.s_log(src))
-        elif k == "gt":
-            slow(self.s_git)
+        elif k in ("gt", "gtf"):
+            slow(self.s_git, k == "gtf")
         elif k == "gr":
             slow(self.s_repo, n)
-        elif k == "gk":
-            self.wait[uid] = "gitauth"
-            scr(chat, mid, ("Пришли одним сообщением: <code>ЛОГИН ТОКЕН</code>, «-» стирает сохранённые.\n"
-                            "Сообщение с токеном будет удалено.", kb([b("Отмена", "gt")])))
+
         elif k == "gc":
             scr(chat, mid, ("⏳ git fetch…", None))
             bg(lambda c: self.do_git_check(c, mid, n))
@@ -819,8 +827,8 @@ class Bot:
         elif k == "gqy":
             scr(chat, mid, ("⏳ git pull…", None))
             bg(lambda c: self.do_git_pull(c, mid, n, True))
-        elif k == "ck":
-            slow(self.s_check)
+        elif k in ("ck", "sys", "lg"):                  # sys и lg: кнопки из старых сообщений
+            slow(self.s_state)
         elif k == "nt":
             with self.h.lock:
                 t = dict(self.h.cfg.get("tg") or {})
@@ -833,8 +841,18 @@ class Bot:
             data = (path.read_bytes()[-2_000_000:] if path and path.exists() else text.encode())
             self.api("sendDocument", http_timeout=60, files={"document": ("log.txt", data)}, chat_id=chat)
 
+    def handle(self, update):
+        try:
+            if "message" in update:
+                self.on_message(update["message"])
+            elif "callback_query" in update:
+                self.on_callback(update["callback_query"])
+        except Exception as ex:  # noqa: BLE001
+            log.warning("tg: %s", clean(ex, self.conf().get("token")))
+
     def loop(self):
         fails = 0
+        pool = ThreadPoolExecutor(4)                    # медленный экран не задерживает остальные нажатия
         while True:
             c = self.conf()
             if not c.get("token"):
@@ -849,10 +867,7 @@ class Bot:
                 for u in self.api("getUpdates", http_timeout=45, offset=self.offset, timeout=30,
                                   allowed_updates=["message", "callback_query"]):
                     self.offset = u["update_id"] + 1
-                    if "message" in u:
-                        self.on_message(u["message"])
-                    elif "callback_query" in u:
-                        self.on_callback(u["callback_query"])
+                    pool.submit(self.handle, u)
                 fails = 0
             except Exception as ex:  # noqa: BLE001
                 fails += 1

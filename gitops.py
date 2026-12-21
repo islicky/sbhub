@@ -11,6 +11,7 @@ import re
 import stat
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import sysctl
@@ -195,10 +196,12 @@ def run(repo, auth, *args, timeout=180):
 
 def info(repo, auth=None):
     """Состояние репозитория для карточки: ветка, адрес (без секретов), последний коммит, ahead/behind, изменённые файлы."""
-    g = lambda *a: run(repo, auth, *a, timeout=20)[1]
-    st = g("status", "-sb").splitlines()
-    return {"branch": g("rev-parse", "--abbrev-ref", "HEAD"), "remote": g("remote", "get-url", "origin"),
-            "last": g("log", "-1", "--format=%h %s (%cr)"), "track": st[0][3:] if st else "",
+    cmds = (("status", "-sb"), ("rev-parse", "--abbrev-ref", "HEAD"), ("remote", "get-url", "origin"),
+            ("log", "-1", "--format=%h %s (%cr)"))
+    with ThreadPoolExecutor(len(cmds)) as ex:               # по очереди на /sdcard это заметно медленно
+        st, branch, remote, last = ex.map(lambda a: run(repo, auth, *a, timeout=20)[1], cmds)
+    st = st.splitlines()
+    return {"branch": branch, "remote": remote, "last": last, "track": st[0][3:] if st else "",
             "dirty": [x for x in st[1:] if x.strip()]}
 
 
