@@ -764,7 +764,7 @@ def refresh_all():
 def report_outage(began):
     """Оповещение о пропаже интернета. Пока сети нет, отправить нечем, поэтому сообщение уходит после её возврата."""
     ended = time.time()
-    text = (f"📡 На устройстве пропадал интернет: {time.strftime('%d.%m %H:%M', time.localtime(began))} – "
+    text = (f"📡 Интернет пропадал: {time.strftime('%d.%m %H:%M', time.localtime(began))} – "
             f"{time.strftime('%H:%M', time.localtime(ended))} (около {max(1, round((ended - began) / 60))} мин).")
     for _ in range(10):                                  # VPN после возврата сети поднимается не сразу
         if tgbot.notify(sys.modules[__name__], text):

@@ -18,11 +18,10 @@ import sysctl
 log = logging.getLogger("sbhub")
 PAGE = 8
 URL_RE = re.compile(r"https?://\S+")
-COMMANDS = [("menu", "главное меню"), ("sh", "консоль: /sh КОМАНДА"), ("git", "обновление из git"), ("help", "справка")]
-HELP = ("Пульт sbhub. /menu — главное меню. /sub ИМЯ ССЫЛКА [hwid=… os=… osVersion=… model=…] — добавить или обновить "
-        "подписку, /add ИМЯ ПОДПИСКА [ПОРТ] — добавить профиль (сообщение со ссылкой удаляется). Подписки хранятся только "
-        "здесь; программы просят доступ по имени подписки, запросы приходят сюда кнопками «Одобрить» и «Отклонить». "
-        "Остальное кнопками: серверы, службы supervisor, состояние сервера, логи.")
+COMMANDS = [("menu", "Главное меню"), ("sh", "Консоль"), ("git", "Обновления"), ("help", "Помощь")]
+HELP = ("👋 <b>Здесь вы управляете VPN для своих ботов.</b>\nВсё доступно кнопками: /menu\n\nКоманды для опытных:\n"
+        "/sub ИМЯ ССЫЛКА — добавить подписку\n/add ИМЯ ПОДПИСКА — создать подключение\n/sh КОМАНДА — консоль\n\n"
+        "🔒 Сообщения со ссылками и паролями удаляются сами.")
 
 
 def clean(text, token=None):
@@ -228,11 +227,11 @@ def parse_device(text):
 ACT_RU = {"start": "Запустить", "stop": "Остановить", "restart": "Перезапустить"}
 # кнопка -> (что ждём, куда ведёт «Отмена», подсказка)
 PROMPTS = {
-    "add": ("add", "px", "<code>ИМЯ ПОДПИСКА [ПОРТ]</code>\n(имена подписок: «Подписки» в меню)"),
-    "bn": ("sub", "bs", "<code>ИМЯ ССЫЛКА [hwid=… os=… osVersion=… model=…]</code>\nСообщение со ссылкой будет удалено."),
-    "hw": ("hwid", "bs", "<code>ЗНАЧЕНИЕ [os=… osVersion=… model=…]</code>\nОбщий для всех подписок, «-» сбрасывает. "
-                         "Сообщение будет удалено."),
-    "gk": ("gitauth", "gt", "<code>ЛОГИН ТОКЕН</code>, «-» стирает сохранённые.\nСообщение с токеном будет удалено."),
+    "add": ("add", "px", "название подключения и подписку, например <code>mybot main</code>"),
+    "bn": ("sub", "bs", "название и ссылку, например <code>main https://…</code>\n🔒 Сообщение со ссылкой я сразу удалю."),
+    "hw": ("hwid", "bs", "ваш HWID (идентификатор устройства). Чтобы сбросить, пришлите «-».\n"
+                         "🔒 Сообщение я удалю."),
+    "gk": ("gitauth", "gt", "логин и токен через пробел. Чтобы забыть их, пришлите «-».\n🔒 Сообщение я удалю."),
 }
 
 
@@ -284,20 +283,20 @@ class Bot:
         profiles = sorted(h.cfg["profiles"])
         bad = [n for n in profiles if ok_icon(h, n) != "✅"]
         pend = sum(1 for r in h.cfg["requests"].values() if r.get("state", "pending") == "pending")
-        text = (f"<b>Пульт sbhub</b>\n{'🟢' if h.alive() else '🔴'} sing-box {'работает' if h.alive() else 'остановлен'}\n"
-                f"Профили: {len(profiles) - len(bad)} из {len(profiles)} с сервером, подписок: {len(h.cfg['subs'])}"
-                + (f"\n⚠️ Без сервера: {e(', '.join(bad))}" if bad else ""))
+        text = (f"<b>Панель управления</b>\n\n{'🟢' if h.alive() else '🔴'} VPN {'работает' if h.alive() else 'выключен'}\n"
+                f"Подключено: {len(profiles) - len(bad)} из {len(profiles)}"
+                + (f"\n⚠️ Нет связи: {e(', '.join(bad))}" if bad else ""))
         on = self.conf().get("notify", True)
-        return text, kb([b("🌐 Профили", "px"), b("🔑 Подписки", "bs")],
+        return text, kb([b("🌐 Подключения", "px"), b("🔑 Подписки", "bs")],
                         [b(f"📨 Запросы ({pend})", "rq")] if pend else [],
-                        [b("⚙️ Службы", "svs"), b("🔀 Обновление", "gt")],
-                        [b("📊 Состояние", "ck"), b("💻 Консоль", "sh")],
-                        [b(f"🔔 Уведомления: {'вкл' if on else 'выкл'}", "nt")])
+                        [b("🤖 Сервисы", "svs"), b("⬆️ Обновления", "gt")],
+                        [b("🩺 Состояние", "ck"), b("💻 Консоль", "sh")],
+                        [b(f"🔔 Уведомления: {'включены' if on else 'выключены'}", "nt")])
 
     def s_subs(self):
         h = self.h
         rows = [b(f"🔑 {n} ({len(h.subnodes.get(n, []))})", f"b:{n}") for n in sorted(h.cfg["subs"])]
-        return (f"<b>Подписки</b>\nСсылки и HWID хранятся только здесь, программы просят доступ сами. "
+        return (f"<b>Подписки</b>\nОтсюда берутся серверы для всех подключений.\n"
                 f"Общий HWID: {'задан' if h.cfg.get('hwid') else 'нет'}",
                 kb(*grid(rows), [b("➕ Добавить", "bn"), b("🔄 Обновить все", "rf")], [b("🆔 Общий HWID", "hw")],
                    [b("« Назад", "m")]))
@@ -327,8 +326,8 @@ class Bot:
     def s_proxy(self):
         h = self.h
         rows = [b(f"{ok_icon(h, n)} {n}", f"p:{n}") for n in sorted(h.cfg["profiles"])]
-        return "<b>Профили</b>\nУ каждой программы свой порт, серверы общие.", kb(
-            *grid(rows), [b("➕ Добавить профиль", "add")], [b("« Назад", "m")])
+        return "<b>Подключения</b>\nУ каждого бота своё. Нажмите, чтобы посмотреть.", kb(
+            *grid(rows), [b("➕ Новое подключение", "add")], [b("« Назад", "m")])
 
     def s_profile(self, n):
         h = self.h
@@ -337,8 +336,8 @@ class Bot:
         i = h.info(n)
         ms = h.rank.get(n, {}).get(h.keys.get(h.cur.get(n)))
         text = (f"{ok_icon(h, n)} <b>{e(n)}</b>\nСервер: {e(i['server'] or '—')}" + (f" · {ms} мс" if ms else "")
-                + f"\nПорт: {i['port']}, серверов: {i['servers']}\nПроверка: {e(', '.join(h.checks(n)))}")
-        return text, kb([b("🔁 Сменить сервер", f"fo:{n}"), b("📋 Серверы", f"nd:{n}:0")],
+                + f"\nДоступно серверов: {i['servers']}\nПорт: {i['port']}")
+        return text, kb([b("🔁 Сменить сервер", f"fo:{n}"), b("🌍 Выбрать сервер", f"nd:{n}:0")],
                         [b("🗑 Удалить", f"rm:{n}"), b("« Назад", "px")])
 
     def s_nodes(self, n, page):
@@ -355,14 +354,14 @@ class Bot:
                 for i in order[page * PAGE:(page + 1) * PAGE]]
         nav = ([b("‹", f"nd:{n}:{page - 1}")] if page else []) + [b(f"{page + 1}/{pages}", "nop")] + \
               ([b("›", f"nd:{n}:{page + 1}")] if page < pages - 1 else [])
-        return f"<b>{e(n)}</b>: выбери сервер", kb(*rows, nav, [b("« Назад", f"p:{n}")])
+        return f"<b>{e(n)}</b>\nВыберите сервер. Самые быстрые сверху.", kb(*rows, nav, [b("« Назад", f"p:{n}")])
 
     def s_services(self):
         rows = sysctl.services()
         if not rows:
-            return "<b>Службы</b>\nsupervisorctl недоступен или служб нет.", kb([b("« Назад", "m")])
+            return "<b>Сервисы</b>\nСписок сейчас недоступен. Попробуйте чуть позже.", kb([b("« Назад", "m")])
         icon = lambda s: "✅" if s == "RUNNING" else "⚠️"
-        return "<b>Службы supervisor</b>", kb(*grid([b(f"{icon(s)} {n}", f"s:{n}") for n, s, _ in rows]),
+        return "<b>Сервисы</b>\n✅ работает · ⚠️ требует внимания", kb(*grid([b(f"{icon(s)} {n}", f"s:{n}") for n, s, _ in rows]),
                                               [b("« Назад", "m")])
 
     def s_service(self, n):
@@ -370,9 +369,9 @@ class Bot:
         if not row:
             return self.s_services()
         run = row[1] == "RUNNING"
-        return f"<b>{e(n)}</b>\n{e(row[1])} {e(row[2])}", kb(
+        return f"<b>{e(n)}</b>\n{'✅ Работает' if run else '⚠️ Не работает'}\n<i>{e(row[1])} {e(row[2])}</i>", kb(
             [b("🔄 Перезапустить", f"sa:{n}:restart"), b("⏹ Стоп" if run else "▶️ Старт", f"sa:{n}:{'stop' if run else 'start'}")],
-            [b("📜 Лог", f"l:s:{n}:stdout"), b("« Назад", "svs")])
+            [b("📜 Журнал", f"l:s:{n}:stdout"), b("« Назад", "svs")])
 
     def s_state(self):
         """Проверка, сервер и логи на одном экране."""
@@ -380,7 +379,7 @@ class Bot:
         probs, _, report = monitor.check(self.h)
         head = "⚠️ Есть проблемы" if probs else "✅ Всё в порядке"
         return (f"<b>Состояние</b>\n{head}\n\n{e(chr(10).join(report))}\n<pre>{e(sysctl.info())}</pre>",
-                kb([b("📜 Лог sbhub", "l:hub"), b("📜 Лог sing-box", "l:sb")], [b("🔄 Обновить", "ck"), b("« Назад", "m")]))
+                kb([b("📜 Журнал панели", "l:hub"), b("📜 Журнал VPN", "l:sb")], [b("🔄 Обновить", "ck"), b("« Назад", "m")]))
 
     def log_text(self, src):
         h = self.h
@@ -410,9 +409,9 @@ class Bot:
     def s_git(self, force=False):
         rows = gitops.repos(force)
         u, t = self.git_auth()
-        head = f"<b>Обновление из git</b>\nДанные входа: {'заданы (' + e(u) + ')' if u and t else 'не заданы'}"
+        head = f"<b>Обновления</b>\nВход в git: {'✅ ' + e(u) if u and t else 'не выполнен'}"
         if not rows:
-            return head + "\nРепозитории ботов не найдены: нужен запущенный supervisor и боты в папках с .git.", kb(
+            return head + "\nПока не вижу проектов, которые можно обновить.", kb(
                 [b("🔑 Логин и токен", "gk"), b("🔄 Повторить", "gtf")], [b("« Назад", "m")])
         lines = [f"• <b>{e(r['name'])}</b>: {e(', '.join(r['services']))}" for r in rows]
         return head + "\n\n" + "\n".join(lines), kb(
@@ -427,18 +426,18 @@ class Bot:
         text = (f"<b>{e(r['name'])}</b>\n<code>{e(r['path'])}</code>\nСлужбы: {e(', '.join(r['services']))}\n"
                 f"Ветка: {e(i['branch'])}\nRemote: {e(i['remote'])}\nКоммит: {e(i['last'])}\nСтатус: {e(i['track'])}"
                 + (f"\n⚠️ Локальных изменений: {len(i['dirty'])}\n<pre>{e(chr(10).join(i['dirty'][:8]))}</pre>" if i["dirty"] else ""))
-        return text, kb([b("🔍 Проверить", f"gc:{rid}"), b("⬇️ Git pull", f"gp:{rid}")],
-                        [b("⬇️ Pull + перезапуск служб", f"gq:{rid}")], [b("« Назад", "gt")])
+        return text, kb([b("🔍 Есть новое?", f"gc:{rid}"), b("⬇️ Только скачать", f"gp:{rid}")],
+                        [b("🚀 Обновить и перезапустить", f"gq:{rid}")], [b("« Назад", "gt")])
 
     def confirm(self, text, yes, no):
-        return text, kb([b("Да", yes), b("Отмена", no)])
+        return text, kb([b("✅ Да", yes), b("✖️ Отмена", no)])
 
     # ───────── действия (в потоке) ─────────
     def do_failover(self, chat, mid, n):
         ok = self.h.failover(n, False)
         self.edit(chat, mid, self.s_profile(n))
         if not ok:
-            self.send(chat, f"⚠️ {e(n)}: рабочий сервер не найден")
+            self.send(chat, f"⚠️ {e(n)}: пока не нашёл рабочий сервер. Попробуйте ещё раз через минуту.")
 
     def _drop(self, chat, msg):
         if msg:
@@ -460,14 +459,14 @@ class Bot:
         body = {k: v for k, v in body.items() if v is not None}
         if len(a) > 2 and a[2].isdigit():
             body["port"] = int(a[2])
-        self.send(chat, f"⏳ Добавляю профиль «{e(a[0])}»…")
+        self.send(chat, f"⏳ Создаю подключение «{e(a[0])}»…")
         try:
             r = self.h.register(a[0], body, approved=True)
         except self.h.ApiError as ex:
-            self.send(chat, f"Не вышло: {e(ex)}")
+            self.send(chat, f"😕 Не получилось: {e(ex)}")
             return
         ok = self.h.failover(a[0], True)
-        self.send(chat, f"{'✅' if ok else '⚠️'} {e(a[0])}: серверов {r['servers']}, порт {r['port']}, "
+        self.send(chat, f"{'✅ Готово!' if ok else '⚠️ Создано, но связи пока нет.'} {e(a[0])}: порт {r['port']}, "
                         f"сервер {e(self.h.info(a[0])['server'] or 'не найден')}", self.s_profile(a[0])[1])
 
     def do_sub_add(self, chat, a, msg=None):
@@ -485,9 +484,9 @@ class Bot:
         try:
             r = self.h.set_sub(a[0], data)
         except self.h.ApiError as ex:
-            self.send(chat, f"Не вышло: {e(ex)}")
+            self.send(chat, f"😕 Не получилось: {e(ex)}")
             return
-        self.send(chat, f"✅ Подписка {e(a[0])}: серверов {r['servers']}", self.s_sub(a[0])[1])
+        self.send(chat, f"✅ Подписка {e(a[0])} добавлена. Серверов: {r['servers']}", self.s_sub(a[0])[1])
 
     def do_hwid(self, chat, a, msg=None):
         """Общий HWID: ЗНАЧЕНИЕ [os=… osVersion=… model=…]; «-» сбрасывает HWID, одни os=… меняют только устройство."""
@@ -499,20 +498,20 @@ class Bot:
         device = parse_device(" ".join(a if val is None else a[1:]))
         self.h.hwid_set({**({"hwid": "" if val == "-" else val} if val is not None else {}),
                          **({"device": device} if device else {})})
-        self.send(chat, "✅ Общий HWID обновлён, подписки перезагружаются", self.s_subs()[1])
+        self.send(chat, "✅ HWID сохранён. Обновляю подписки…", self.s_subs()[1])
 
     def do_sub_refresh(self, chat, mid, n):
         try:
             self.h.set_sub(n, {"refresh": True})
         except self.h.ApiError as ex:
-            self.send(chat, f"Не вышло: {e(ex)}")
+            self.send(chat, f"😕 Не получилось: {e(ex)}")
         self.edit(chat, mid, self.s_sub(n))
 
     def do_request(self, chat, mid, n, ok, sub=None):
         try:
             self.h.approve(n, sub) if ok else self.h.deny(n)
         except self.h.ApiError as ex:
-            self.send(chat, f"Не вышло: {e(ex)}")
+            self.send(chat, f"😕 Не получилось: {e(ex)}")
         self.edit(chat, mid, self.s_requests())
 
     def do_service(self, chat, mid, n, act):
@@ -573,7 +572,7 @@ class Bot:
             self.send(chat, f"❌ Не работают: {e(', '.join(failed))}. Новых коммитов не было, откатывать нечего.")
         for n in r["services"]:
             if n in me:                                  # пульт перезапускается после всех проверок
-                self.send(chat, f"🔄 Перезапускаю {e(n)} (в ней работает пульт, он вернётся сам)")
+                self.send(chat, f"🔄 Перезапускаю {e(n)} (это сама панель, она вернётся через несколько секунд)")
                 if old and gitops.head(r["path"]) != old:  # пришёл новый код: под присмотром сторожа
                     selfupdate.restart(self.h, r["path"], old, n)
                 else:
@@ -588,7 +587,7 @@ class Bot:
             if not res:
                 bad.add(n)
         if names:
-            self.send(chat, f"⏳ Слежу {sysctl.UPDATE_WATCH} с, что службы не падают")
+            self.send(chat, f"⏳ Слежу {sysctl.UPDATE_WATCH} с, что всё работает стабильно")
         end = time.time() + sysctl.UPDATE_WATCH
         while names:
             time.sleep(3)
@@ -622,7 +621,7 @@ class Bot:
             report += [f"== {n}: {' '.join(rows.get(n, (n, 'UNKNOWN', ''))[1:])} ==", reason,
                        "-- stderr --", err, "-- stdout --", out]
         text = monitor.TOKEN.sub("***", gitops.scrub("\n".join(report), auth))
-        self.send(chat, "❌ После обновления не встали службы, откатываю.\n" + "\n".join(reasons)[:3500])
+        self.send(chat, "❌ Новая версия не запустилась. Возвращаю прежнюю, отчёт ниже.\n" + "\n".join(reasons)[:3500])
         try:
             self.api("sendDocument", http_timeout=60, files={"document": ("update-fail.txt", text.encode())}, chat_id=chat)
         except RuntimeError as ex:                       # отчёт не ушёл: откат всё равно нужен
@@ -631,9 +630,9 @@ class Bot:
         if not ok:
             self.send(chat, f"❌ Откат не удался\n<pre>{e(out[-2000:])}</pre>")
             return
-        self.send(chat, f"↩️ Вернул коммит <code>{old[:7]}</code>")
+        self.send(chat, f"↩️ Вернул версию <code>{old[:7]}</code>")
         still = self.restart_watch(chat, names)
-        self.send(chat, f"❌ И после отката не работают: {e(', '.join(still))}" if still else "✅ После отката службы работают")
+        self.send(chat, f"❌ И после отката не работают: {e(', '.join(still))}" if still else "✅ Прежняя версия снова работает")
 
     # ───────── приём ─────────
     def admin(self, uid):
@@ -670,7 +669,7 @@ class Bot:
             elif cmd in ("add", "sub", "hwid", "gitauth"):
                 self.run_input(cmd, chat, a, msg)
             else:
-                self.send(chat, "Не знаю такой команды: /menu")
+                self.send(chat, "Не знаю такой команды. Откройте /menu")
         else:
             want = self.wait.pop(uid, None)
             if want in ("add", "sub", "hwid", "gitauth"):
@@ -683,18 +682,18 @@ class Bot:
     busy, cwd = False, None                              # консоль: идёт ли команда и текущая папка
 
     def s_console(self):
-        return (f"<b>Консоль</b>\n<code>{e(self.cwd or sysctl.HOME)}</code>\nПришли команду. Таймаут {sysctl.SHELL_TIMEOUT} с, "
+        return (f"<b>Консоль</b>\n<code>{e(self.cwd or sysctl.HOME)}</code>\nОтправьте команду. На выполнение даётся {sysctl.SHELL_TIMEOUT} с, "
                 "интерактивные программы (nano, top) не работают.", kb([b("✖️ Выйти из консоли", "shx")]))
 
     def console(self, chat, uid, msg, cmd):
         """Команда на сервере. Сюда попадает только админ из личного чата (проверено в on_message)."""
         if time.time() - msg.get("date", 0) > 120:       # после перезапуска Telegram может прислать команду повторно
-            self.send(chat, "Старая команда пропущена, пришли ещё раз")
+            self.send(chat, "⌛ Эта команда устарела, отправьте её ещё раз")
         elif cmd in ("exit", "выход"):
             self.wait.pop(uid, None)
             self.send(chat, *self.s_main())
         elif self.busy:
-            self.send(chat, "⏳ Ещё выполняется предыдущая команда")
+            self.send(chat, "⏳ Подождите, ещё выполняется прошлая команда")
         else:
             self.busy = True
             log.info("tg: консоль: %s", cmd.split()[0].split("=")[0][:30])     # без аргументов: в них бывают секреты
@@ -718,7 +717,7 @@ class Bot:
             fn(chat, *a, **kw)
         except Exception as ex:  # noqa: BLE001
             log.exception("tg: действие не выполнено")
-            self.send(chat, f"Ошибка: {e(clean(type(ex).__name__ + ': ' + str(ex), self.conf().get('token')))[:500]}")
+            self.send(chat, f"😕 Что-то пошло не так: {e(clean(type(ex).__name__ + ': ' + str(ex), self.conf().get('token')))[:500]}")
 
     def on_callback(self, cb):
         chat, mid = cb["message"]["chat"]["id"], cb["message"]["message_id"]
@@ -759,7 +758,7 @@ class Bot:
         elif k in PROMPTS:
             want, back, hint = PROMPTS[k]
             self.wait[uid] = want
-            scr(chat, mid, (f"Пришли одним сообщением: {hint}", kb([b("Отмена", back)])))
+            scr(chat, mid, (f"✍️ Пришлите {hint}", kb([b("Отмена", back)])))
         elif k == "bs":
             scr(chat, mid, self.s_subs())
         elif k == "b":
@@ -769,13 +768,13 @@ class Bot:
             scr(chat, mid, ("⏳ Обновляю подписку…", None))
             bg(lambda c: self.do_sub_refresh(c, mid, n))
         elif k == "bd":
-            scr(chat, mid, self.confirm(f"Удалить подписку «{e(n)}»? Ссылка и HWID будут стёрты.", f"bdy:{n}", f"b:{n}"))
+            scr(chat, mid, self.confirm(f"Удалить подписку «{e(n)}»? Её серверы перестанут быть доступны.", f"bdy:{n}", f"b:{n}"))
         elif k == "bdy":
             try:
                 self.h.delete_sub(n)
                 scr(chat, mid, self.s_subs())
             except self.h.ApiError as ex:
-                scr(chat, mid, (f"Не вышло: {e(ex)}", kb([b("« Назад", f"b:{n}")])))
+                scr(chat, mid, (f"😕 Не получилось: {e(ex)}", kb([b("« Назад", f"b:{n}")])))
         elif k == "rq":
             scr(chat, mid, self.s_requests())
         elif k in ("ra", "rd"):
@@ -790,7 +789,7 @@ class Bot:
                 pass
             scr(chat, mid, self.s_requests())
         elif k == "rm":
-            scr(chat, mid, self.confirm(f"Удалить профиль «{e(n)}»? Бот, который его использует, потеряет прокси.",
+            scr(chat, mid, self.confirm(f"Удалить подключение «{e(n)}»? Бот, который им пользуется, останется без VPN.",
                                         f"rmy:{n}", f"p:{n}"))
         elif k == "rmy":
             try:
@@ -803,7 +802,7 @@ class Bot:
         elif k == "s":
             scr(chat, mid, self.s_service(n))
         elif k == "sa":
-            scr(chat, mid, self.confirm(f"{ACT_RU.get(d[2], '?')} службу «{e(n)}»?", f"say:{n}:{d[2]}", f"s:{n}"))
+            scr(chat, mid, self.confirm(f"{ACT_RU.get(d[2], '?')} сервис «{e(n)}»?", f"say:{n}:{d[2]}", f"s:{n}"))
         elif k == "say":
             scr(chat, mid, (f"⏳ {ACT_RU.get(d[2], '?')}: «{e(n)}»…", None))
             bg(lambda c: self.do_service(c, mid, n, d[2]))
@@ -817,15 +816,15 @@ class Bot:
             slow(self.s_repo, n)
 
         elif k == "gc":
-            scr(chat, mid, ("⏳ git fetch…", None))
+            scr(chat, mid, ("⏳ Проверяю обновления…", None))
             bg(lambda c: self.do_git_check(c, mid, n))
         elif k == "gp":
-            scr(chat, mid, ("⏳ git pull…", None))
+            scr(chat, mid, ("⏳ Скачиваю обновление…", None))
             bg(lambda c: self.do_git_pull(c, mid, n))
         elif k == "gq":
-            scr(chat, mid, self.confirm("git pull и перезапуск всех служб этого репозитория?", f"gqy:{n}", f"gr:{n}"))
+            scr(chat, mid, self.confirm("Обновить проект и перезапустить его? Если после этого он не заработает, я верну прежнюю версию.", f"gqy:{n}", f"gr:{n}"))
         elif k == "gqy":
-            scr(chat, mid, ("⏳ git pull…", None))
+            scr(chat, mid, ("⏳ Скачиваю обновление…", None))
             bg(lambda c: self.do_git_pull(c, mid, n, True))
         elif k in ("ck", "sys", "lg"):                  # sys и lg: кнопки из старых сообщений
             slow(self.s_state)

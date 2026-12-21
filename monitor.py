@@ -34,6 +34,8 @@ FAILS = max(1, _int("SBHUB_PROFILE_FAILS", 3))         # плановых про
 pstate = {}                    # профиль -> результат плановой проверки (False только после FAILS неудач подряд)
 _pid, _streak, _sent, _bad, _pfail = {}, {}, {}, {}, {}
 e = html.escape
+STATE_RU = {"FATAL": "не запускается", "BACKOFF": "постоянно падает", "EXITED": "завершился", "UNKNOWN": "не отвечает",
+            "STOPPED": "остановлен"}
 
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -92,32 +94,32 @@ def check(h):
         m = re.search(r"pid (\d+)", rest)
         pid = int(m[1]) if m else None
         if st in BAD or (st == "STOPPED" and n not in sysctl.EXPECTED):
-            probs[f"svc:{n}"] = f"Служба {e(n)}: {e(st)} {e(rest)}".strip()
+            probs[f"svc:{n}"] = f"Сервис {e(n)} {STATE_RU.get(st, e(st))}"
         if pid and _pid.get(n) and _pid[n] != pid and st == "RUNNING" and time.time() > sysctl.QUIET.get(n, 0):
             if time.time() - _sent.get(f"re:{n}", 0) > COOLDOWN:      # падающая по кругу служба не заваливает чат
                 _sent[f"re:{n}"] = time.time()
-                events.append(f"🔄 Служба {e(n)} перезапустилась (pid {_pid[n]} → {pid}), вероятно упала{why(n)}")
+                events.append(f"🔄 Сервис {e(n)} неожиданно перезапустился{why(n)}")
         if pid:
             _pid[n] = pid
         report.append(f"{'✅' if st == 'RUNNING' else '⚠️'} {n}: {st}")
     if not svcs:
-        report.append("➖ supervisor недоступен")
+        report.append("➖ Список сервисов недоступен")
     if h.cfg["profiles"]:
         if not h.alive():
-            probs["sb"] = "sing-box не запущен"
-        report.append(f"{'✅' if h.alive() else '⚠️'} sing-box")
+            probs["sb"] = "VPN выключен"
+        report.append(f"{'✅' if h.alive() else '⚠️'} VPN")
     for n in sorted(h.cfg["profiles"]):
         ok = pstate.get(n)
         if ok is False:
-            probs[f"px:{n}"] = f"Профиль {e(n)}: нет рабочего сервера"
-        report.append(f"{'⚠️' if ok is False else '✅'} профиль {n}: {h.info(n)['server'] or 'сервер не выбран'}")
+            probs[f"px:{n}"] = f"Подключение {e(n)}: нет связи ни с одним сервером"
+        report.append(f"{'⚠️' if ok is False else '✅'} {n}: {h.info(n)['server'] or 'сервер не выбран'}")
     mt = sysctl.metrics()
     for key, label, limit in (("mem", "память", MEM_PCT), ("disk", "диск", DISK_PCT)):
         v = mt.get(key)
         if v is None:
             continue
         if v >= limit:
-            probs[key] = f"Мало ресурсов: {label} занято {v}% (порог {limit}%)"
+            probs[key] = f"Заканчивается место или память: {label} {v}%"
         report.append(f"{'⚠️' if v >= limit else '✅'} {label}: {v}%")
     bat = mt.get("bat")
     if bat:
@@ -145,11 +147,11 @@ def tick(h):
             _streak.pop(k, None)
             continue
         if k not in _bad or now - _sent.get(k, 0) > COOLDOWN:
-            msgs.append(f"⚠️ {text}" + (why(k[4:]) if k.startswith("svc:") and "STOPPED" not in text else ""))
+            msgs.append(f"⚠️ {text}" + (why(k[4:]) if k.startswith("svc:") and STATE_RU["STOPPED"] not in text else ""))
             _sent[k] = now
         _bad[k] = text
     for k in [k for k in _bad if k not in probs]:
-        msgs.append(f"✅ Восстановилось: {_bad.pop(k)}")
+        msgs.append(f"✅ Снова в порядке: {_bad.pop(k)}")
     msgs += events
     part = ""
     for m in msgs:                                       # длинное режем по сообщениям, чтобы не порвать разметку
@@ -166,7 +168,7 @@ def run(h):
     time.sleep(20)                                       # дать sing-box и профилям подняться
     for _ in range(6):                                   # прокси может подняться не сразу
         c = tgbot.effective(h)
-        if not (c.get("token") and c.get("admins")) or tgbot.notify(h, "🟢 sbhub запущен"):
+        if not (c.get("token") and c.get("admins")) or tgbot.notify(h, "🟢 Панель запущена и готова к работе"):
             break
         time.sleep(20)
     while True:
