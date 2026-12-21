@@ -53,6 +53,7 @@ envfile.load()                  # переменные из .env должны б
 import monitor  # noqa: E402
 import subparse  # noqa: E402
 import tgbot  # noqa: E402
+import wifi  # noqa: E402
 import xray  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
@@ -774,7 +775,7 @@ def maintenance():
     """Каждые 15 с: следить за сетью, поднять упавший или зависший sing-box; раз в минуту проверить профили (keepalive);
     раз в 8 ч обновить подписки."""
     t_check = t_sub = time.time()
-    net, hung, lost = True, 0, 0.0
+    net, hung, lost, kicked = True, 0, 0.0, 0.0
     while True:
         time.sleep(15)
         try:
@@ -791,6 +792,12 @@ def maintenance():
                 else:
                     lost = time.time()
                     log.warning("на устройстве нет сети, жду")
+                    if wifi.SSH:
+                        log.warning("Wi-Fi: %s", wifi.state())
+            if wifi.SSH and wifi.AFTER > 0 and not up and time.time() - max(lost, kicked) >= wifi.AFTER:
+                log.warning("сети нет %d с, переподключаю Wi-Fi (%s)", time.time() - lost, wifi.state())
+                kicked = time.time()
+                wifi.reconnect()
             if alive():
                 try:
                     hung = 0 if call("GET", "/version", timeout=5).ok else hung + 1

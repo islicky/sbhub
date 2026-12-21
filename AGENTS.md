@@ -98,6 +98,7 @@ supervisor и состояние сервера для пульта), gitops.py 
 - Кнопки пульта «Проверка» (отчёт сразу) и «Уведомления» (вкл/выкл, хранится в data/hub.json, поле tg.notify). Если упал сам sbhub, оповестить некому: о его перезапуске supervisor-ом сообщает сообщение «sbhub запущен» после старта.
 - Новая проверка: добавить в monitor.check() запись в probs (ключ -> текст) и строку в report; текст проблемы экранировать html.escape.
 
+- Wi-Fi телефона (wifi.py, включается SBHUB_WIFI_SSH): sbhub в Debian вызывает Termux:API по SSH в Termux. При пропаже сети пишет состояние Wi-Fi в лог; если сети нет SBHUB_WIFI_AFTER с, выключает и включает Wi-Fi, повторяя с тем же периодом.
 ## 9. Диагностика
 - Упавший xray поднимает фоновая служба (xray.revive).
 - data/hub.log (демон), data/singbox.log (sing-box), data/xray.log (xray), команда python hub.py list.
